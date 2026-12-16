@@ -53,3 +53,15 @@ matrix_cc_binary(
         "//app/nm_lib:nm",
     ],
 )
+
+# GraphIR interpreter: LayerNorm, MatMul, GELU, broadcast Add, Softmax
+matrix_cc_binary(
+    name = "bench_nm_graph_interp",
+    srcs = ["benchmark_nm_graph_interp.cpp"],
+    deps = [
+        "@google_benchmark//:benchmark",
+        "//app/nm_lib:nm",
+        "//app/nm_lib:nm_engine_c",
+        "//app/nm_lib:nm_import_graphir",
+    ],
+)
