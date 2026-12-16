@@ -8,8 +8,8 @@ GraphIR components.
 Requires: macOS on Apple Silicon, [Bazel](https://bazel.build) 10 (see `.bazelversion`).
 
 ```bash
-git clone https://github.com/tragisch/14_NN.git
-cd 14_NN
+git clone https://github.com/tragisch/nn.git
+cd nn
 bazel build //...              # build everything
 bazel test //app/nm_lib/...    # run tests
 bazel run //examples/xor:xor   # run the XOR example
@@ -102,20 +102,20 @@ called `NmNetwork` because `NmModel` belongs to the legacy `nm.h`. The header
 imports into Swift through `include/module.modulemap`. The design notes are in
 [docs/api_m1_entwurf.md](docs/api_m1_entwurf.md).
 
-For regression set `fit.loss = NM_LOSS_MSE` explicitly: with `NM_LOSS_NONE` and
-targets the library trains with cross-entropy.
+With `NM_LOSS_NONE` (the default) the loss follows the output layer:
+cross-entropy after Softmax, mean squared error otherwise, so regression
+works with the defaults.
 
 ### Use without Bazel
 
-Build the self-contained archive once and link it from any build system. The
-mMatrix header directory is needed as well, because `nm_types.h` includes
-`sm.h`:
+Build the self-contained archive once and link it from any build system.
+Only nm_lib's own include directory is needed:
 
 ```text
 bazel build //app/nm_lib/ffi:nm_api_static
 
 clang -O2 -std=c11 my_program.c \
-  -Iapp/nm_lib/include -I/path/to/mMatrix/app/matrix/include \
+  -Iapp/nm_lib/include \
   bazel-bin/app/nm_lib/ffi/libnm_api_static.a \
   -framework Accelerate -framework Metal -framework MetalPerformanceShaders \
   -framework MetalPerformanceShadersGraph -framework Foundation \
@@ -129,8 +129,9 @@ Details: [docs/getting-started/installation.md](docs/getting-started/installatio
 No CSV or data loader, no gradient with respect to the input, no custom loss,
 no single training step and no direct weight access. Optimization on a trained
 surrogate works through `predict` only
-([docs/api/optimization.md](docs/api/optimization.md)). There is no API call
-for the thread count; `OMP_NUM_THREADS` is honoured.
+([docs/api/optimization.md](docs/api/optimization.md)).
+`nm_set_num_threads` and `nm_set_log_level` set the thread count and how much
+the library writes to stderr.
 
 ## Quick Example (frontend and engine)
 

@@ -9,6 +9,8 @@
 #include "nm_api.h"
 #include "nm_engine_c.h"
 #include "nm_export_graphir.h"
+#include "nm_frontend_internal.h"
+#include "nm_model_internal.h"
 #include "nm_graph_ir_internal.h"
 #include "nm.h"
 #include <math.h>
@@ -217,6 +219,20 @@ NmFitOptions nm_fit_options_default(void) {
                         .validation_split = 0.0f};
 }
 
+/* NM_LOSS_NONE with targets: cross-entropy when the network ends in Softmax
+ * (classification), mean squared error otherwise (regression, Sigmoid or
+ * linear outputs). */
+static NmLoss default_loss(const NmNetwork *model) {
+  const NmGraphModel *g = model->graph;
+  if (g && g->model_output_id < g->value_count) {
+    uint32_t producer = g->values[g->model_output_id].producer_node_id;
+    if (producer < g->node_count &&
+        g->nodes[producer].op_type == NM_IR_OP_SOFTMAX)
+      return NM_LOSS_CROSS_ENTROPY;
+  }
+  return NM_LOSS_MSE;
+}
+
 static const char *status_text(NmStatus s) {
   switch (s) {
   case NM_STATUS_OK: return "ok";
@@ -227,6 +243,14 @@ static const char *status_text(NmStatus s) {
   case NM_STATUS_UNSUPPORTED_TYPE: return "unsupported by this backend";
   default: return "internal error";
   }
+}
+
+const char *nm_status_string(NmStatus status) { return status_text(status); }
+
+void nm_set_num_threads(size_t count) { nm_runtime_set_threads(count); }
+
+void nm_set_log_level(NmLogLevel level) {
+  nm_runtime_set_log_level(level == NM_LOG_OFF ? -1 : (int)level);
 }
 
 static void model_close(NmNetwork *model) {
@@ -275,15 +299,14 @@ NmNetwork *nm_network_build(const NmSpec *spec, const NmBuildOptions *options) {
   NmNetwork *model = model_alloc(options);
   if (!model)
     return NULL;
-  if (options && options->seed)
-    nm_set_seed(options->seed);
-
   model->frontend = nm_frontend_create(spec->input);
   if (!model->frontend) {
     set_error("nm_network_build: cannot create the model");
     model_close(model);
     return NULL;
   }
+  if (options && options->seed)
+    nm_frontend_set_init_seed(model->frontend, options->seed);
   for (size_t i = 0; i < spec->count; ++i) {
     const SpecLayer *l = &spec->layers[i];
     NmStatus status = NM_STATUS_INTERNAL_ERROR;
@@ -422,7 +445,7 @@ static NmStatus fit_locked(NmNetwork *model, NmTensor inputs,
   }
   NmLoss loss = opts.loss;
   if (loss == NM_LOSS_NONE)
-    loss = targets ? NM_LOSS_CROSS_ENTROPY : NM_LOSS_MSE;
+    loss = targets ? default_loss(model) : NM_LOSS_MSE;
 
   size_t val_rows = (size_t)((double)x.rows * (double)opts.validation_split);
   size_t train_rows = x.rows - val_rows;
@@ -647,8 +670,11 @@ NmStatus nm_network_evaluate(const NmNetwork *model, NmTensor inputs,
     set_error("nm_network_evaluate: model and out must not be NULL");
     return NM_STATUS_INVALID_ARGUMENT;
   }
+  if (loss == NM_LOSS_NONE)
+    loss = default_loss(model);
   if (loss != NM_LOSS_MSE && loss != NM_LOSS_CROSS_ENTROPY) {
-    set_error("nm_network_evaluate: choose NM_LOSS_MSE or NM_LOSS_CROSS_ENTROPY");
+    set_error("nm_network_evaluate: choose NM_LOSS_NONE, NM_LOSS_MSE or "
+              "NM_LOSS_CROSS_ENTROPY");
     return NM_STATUS_INVALID_ARGUMENT;
   }
   FloatMatrix x;

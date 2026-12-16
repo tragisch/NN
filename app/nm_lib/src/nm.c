@@ -19,9 +19,14 @@
  */
 
 #include "nm.h"
+#include "nm_model_internal.h"
+#include <log.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 void sm_set_random_seed(uint64_t seed);
 
@@ -98,6 +103,23 @@ const NmBackendCapabilities *nm_backend_capabilities(void) {
 }
 
 void nm_set_seed(uint64_t seed) { sm_set_random_seed(seed); }
+
+void nm_runtime_set_threads(size_t count) {
+#ifdef _OPENMP
+  omp_set_num_threads(count ? (int)count : omp_get_num_procs());
+#else
+  (void)count;
+#endif
+}
+
+void nm_runtime_set_log_level(int level) {
+  if (level < LOG_TRACE || level > LOG_FATAL) {
+    log_set_quiet(true);
+    return;
+  }
+  log_set_quiet(false);
+  log_set_level(level);
+}
 
 void nm_relu(FloatMatrix *mat) {
   sm_apply_relu(mat);

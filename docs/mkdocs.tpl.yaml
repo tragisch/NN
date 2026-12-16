@@ -1,5 +1,5 @@
 site_name: NN Library Documentation
-repo_url: https://github.com/tragisch/14_NN
+repo_url: https://github.com/tragisch/nn
 docs_dir: BAZEL_DOCS_DIR_PLACEHOLDER
 site_dir: site
 edit_uri: edit/main/

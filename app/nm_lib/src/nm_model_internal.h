@@ -122,10 +122,23 @@ bool optimizer_apply_tensor(const NmOptimizerConfig *cfg, uint64_t step,
                             NmOptSlot *slot, FloatTensor *param,
                             const FloatTensor *grad, float grad_scale);
 
+/* Process-wide runtime settings behind nm_api.h. count == 0 restores the
+ * default thread count; a level outside log.c's LOG_TRACE..LOG_FATAL
+ * silences the library log. */
+void nm_runtime_set_threads(size_t count);
+void nm_runtime_set_log_level(int level);
+
 /* Shared model/layer helpers. */
 const char *layer_type_name(NmLayerType t);
 size_t layer_param_count(const NmLayerEntry *e);
-FloatTensor *he_init_4d(size_t cout, size_t cin, size_t kh, size_t kw);
+/* He-normal weights. seed == 0 draws from the process-wide mMatrix random
+ * state; otherwise the values depend only on (seed, stream). */
+void nm_init_he_values(float *dst, size_t n, size_t fan_in, uint64_t seed,
+                       uint64_t stream);
+FloatMatrix *he_init_2d(size_t rows, size_t cols, size_t fan_in, uint64_t seed,
+                        uint64_t stream);
+FloatTensor *he_init_4d(size_t cout, size_t cin, size_t kh, size_t kw,
+                        uint64_t seed, uint64_t stream);
 void destroy_layer_params(NmLayerEntry *e);
 const NmLayerOps *layer_ops_for_type(NmLayerType type);
 bool trainable_is_dense_only(const NmTrainable *t);

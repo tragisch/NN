@@ -72,7 +72,9 @@ NmStatus nm_spec_flatten(NmSpec *NM_NONNULL spec);
 /* ---- Building ---------------------------------------------------------- */
 
 typedef struct {
-  uint64_t seed;      /* 0: keep the library's random state */
+  uint64_t seed;      /* initial weights depend only on this seed (per
+                         network, safe for parallel builds); 0 draws them
+                         from the process-wide random state */
   bool deterministic; /* same seed and data give the same weights */
   NmBackendType backend;
 } NmBuildOptions;
@@ -90,8 +92,9 @@ void nm_network_free(NmNetwork *NM_NULLABLE model);
 /* ---- Training ---------------------------------------------------------- */
 
 typedef struct {
-  NmLoss loss;           /* NM_LOSS_NONE: cross-entropy with targets, MSE
-                            without (autoencoder) */
+  NmLoss loss;           /* NM_LOSS_NONE: cross-entropy if the network
+                            ends in Softmax, else mean squared error (also
+                            for autoencoders) */
   NmOptimizerType optimizer;
   float learning_rate;
   size_t batch_size;
@@ -194,6 +197,32 @@ NmStatus nm_network_export_graphir(const NmNetwork *NM_NONNULL model,
 
 /* Message of the last failed call on this thread ("" if none). */
 const char *NM_NONNULL nm_last_error(void);
+
+/* Short English name of a status code, e.g. "invalid argument". */
+const char *NM_NONNULL nm_status_string(NmStatus status);
+
+/* ---- Runtime settings (process-wide) ----------------------------------- */
+
+/* Worker threads for the parallel kernels started from the calling thread
+ * (OpenMP). Small networks often run faster with 1. 0 restores the default
+ * (one per core). */
+void nm_set_num_threads(size_t count);
+
+typedef enum {
+  NM_LOG_TRACE = 0, /* default: every message */
+  NM_LOG_DEBUG = 1,
+  NM_LOG_INFO = 2,
+  NM_LOG_WARN = 3,
+  NM_LOG_ERROR = 4,
+  NM_LOG_FATAL = 5,
+  NM_LOG_OFF = 6,   /* the library writes nothing to stderr */
+} NmLogLevel;
+
+/* Which library messages reach stderr. Errors are always also reported
+ * through NmStatus and nm_last_error(), so NM_LOG_OFF loses nothing. The
+ * setting is shared with log.c (third_party/log.c) if the program uses it
+ * too. */
+void nm_set_log_level(NmLogLevel level);
 
 #ifdef __cplusplus
 }

@@ -51,6 +51,12 @@ static NmSeq *open_builder(NmFrontendModel *model) {
   return model && !model->finalized ? model->builder : NULL;
 }
 
+void nm_frontend_set_init_seed(NmFrontendModel *model, uint64_t seed) {
+  NmSeq *builder = open_builder(model);
+  if (builder)
+    builder->init_seed = seed;
+}
+
 NmStatus nm_frontend_add_dense(NmFrontendModel *model,
                                const NmDenseConfig *config) {
   NmSeq *builder = open_builder(model);

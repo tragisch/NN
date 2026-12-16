@@ -225,6 +225,10 @@ struct NmSeq {
   NmSerializationState storage;
   NmIrGraph compiled_graph;
   bool compiled;
+  /* Seed for the initial weights of layers added from now on; 0 uses the
+   * process-wide mMatrix random state. Kept per model, so builds with
+   * different seeds may run in parallel. */
+  uint64_t init_seed;
 };
 
 /* What the training loops need from a model: layers with their parameters,

@@ -69,8 +69,8 @@ With these settings the training error ends around `0.001`; the printed value fo
 ## Classification: three classes
 
 Targets are one-hot rows, the output layer is Softmax and the loss is
-cross-entropy (which is also what `NM_LOSS_NONE` selects when you pass
-targets).
+cross-entropy (which is also what `NM_LOSS_NONE` selects after a Softmax
+output).
 
 ```c
 #include "nm_api.h"

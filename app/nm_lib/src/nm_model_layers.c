@@ -57,10 +57,46 @@ size_t layer_param_count(const NmLayerEntry *e) {
   }
 }
 
-FloatTensor *he_init_4d(size_t cout, size_t cin, size_t kh, size_t kw) {
+static uint64_t init_mix64(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ull;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+  return x ^ (x >> 31);
+}
+
+static double init_uniform(uint64_t seed, uint64_t stream, uint64_t idx) {
+  uint64_t x = init_mix64(seed ^ init_mix64(stream ^ 0xD2B74407B1CE6E93ull) ^
+                          (idx * 0x9E3779B97F4A7C15ull));
+  /* (0, 1]: never 0, so log() below stays finite. */
+  return ((double)(x >> 11) + 1.0) / 9007199254740992.0;
+}
+
+void nm_init_he_values(float *dst, size_t n, size_t fan_in, uint64_t seed,
+                       uint64_t stream) {
+  const double stddev = sqrt(2.0 / (double)(fan_in ? fan_in : 1));
+  for (size_t i = 0; i < n; ++i) {
+    double u1 = init_uniform(seed, stream, 2 * (uint64_t)i);
+    double u2 = init_uniform(seed, stream, 2 * (uint64_t)i + 1);
+    double z = sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+    dst[i] = (float)(z * stddev);
+  }
+}
+
+FloatMatrix *he_init_2d(size_t rows, size_t cols, size_t fan_in, uint64_t seed,
+                        uint64_t stream) {
+  if (seed == 0)
+    return sm_create_random_he(rows, cols, fan_in);
+  FloatMatrix *m = sm_create(rows, cols);
+  if (m)
+    nm_init_he_values(m->values, rows * cols, fan_in, seed, stream);
+  return m;
+}
+
+FloatTensor *he_init_4d(size_t cout, size_t cin, size_t kh, size_t kw,
+                        uint64_t seed, uint64_t stream) {
   size_t fan_in = cin * kh * kw;
   size_t numel = cout * cin * kh * kw;
-  FloatMatrix *tmp = sm_create_random_he(cout, cin * kh * kw, fan_in);
+  FloatMatrix *tmp = he_init_2d(cout, cin * kh * kw, fan_in, seed, stream);
   if (!tmp)
     return NULL;
 

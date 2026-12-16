@@ -16,7 +16,8 @@ programs never include them.
 | Use | `nm_network_predict`, `nm_network_predict_inputs`, `nm_network_predict_batches`, `nm_network_evaluate`, `nm_network_input_count`, `nm_network_input_info` |
 | Inspect | `nm_network_parameter_count`, `nm_network_summary` |
 | Persist | `nm_network_save`, `nm_network_load`, `nm_network_import_graphir`, `nm_network_export_graphir` |
-| Errors | `NmStatus`, `nm_last_error` |
+| Errors | `NmStatus`, `nm_last_error`, `nm_status_string` |
+| Runtime | `nm_set_num_threads`, `nm_set_log_level` |
 
 Handles are opaque (`NmSpec`, `NmNetwork`). Types are plain C, so the header
 imports into Swift through `include/module.modulemap` and is annotated with
@@ -36,7 +37,7 @@ imports into Swift through `include/module.modulemap` and is annotated with
 - `NmStatus`: `NM_STATUS_OK` or an error class.
 - `NmShape`: the shape of one example, `ndim` 1 to 3.
 - `NmActivation`: `NONE`, `RELU`, `SIGMOID`, `TANH`, `SOFTMAX`.
-- `NmLoss`: `NONE` (decide from the targets), `MSE`, `CROSS_ENTROPY`.
+- `NmLoss`: `NONE` (decide from the output layer), `MSE`, `CROSS_ENTROPY`.
 - `NmOptimizerType`: `SGD`, `MOMENTUM`, `RMSPROP`, `ADAM`.
 - `NmBackendType`: `AUTO`, `DEFAULT` (both select the same kernels today).
 - `NmBuildOptions`, `NmFitOptions`, `NmProgress`, `NmMetrics`: small structs

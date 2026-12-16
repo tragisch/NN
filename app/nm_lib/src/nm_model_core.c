@@ -226,7 +226,8 @@ NmStatus nm_seq_add_dense(NmSeq *m, const NmDenseConfig *cfg) {
   if (!p)
     return NM_STATUS_ALLOC_FAILED;
 
-  p->weights = sm_create_random_he(in_dim, cfg->units, in_dim);
+  p->weights =
+      he_init_2d(in_dim, cfg->units, in_dim, m->init_seed, m->num_layers);
   p->bias = sm_create_zeros(1, cfg->units);
   if (!p->weights || !p->bias) {
     sm_destroy(p->weights);
@@ -300,7 +301,7 @@ NmStatus nm_seq_add_conv2d(NmSeq *m, const NmConv2dConfig *cfg) {
     p->algo = NM_CONV_ALGO_AUTO;
   }
 
-  p->weight = he_init_4d(cfg->filters, cin, kh, kw);
+  p->weight = he_init_4d(cfg->filters, cin, kh, kw, m->init_seed, m->num_layers);
   p->bias = st_create(1, (size_t[]){cfg->filters});
   if (!p->weight || !p->bias) {
     st_destroy(p->weight);

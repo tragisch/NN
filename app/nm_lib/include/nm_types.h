@@ -14,7 +14,8 @@
 
 #define NM_SHARED_TYPES_DEFINED 1
 
-#include "sm.h"
+/* No mMatrix header here: nm_api.h users need only nm_lib headers. Headers
+ * that use FloatMatrix (nm.h, nm_engine_c.h) include sm.h themselves. */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

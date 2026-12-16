@@ -11,6 +11,7 @@
 #define NM_ENGINE_C_H
 
 #include "nm_frontend.h"
+#include "sm.h"
 #include "nm_import_graphir.h"
 #include "nm_weightset.h"
 

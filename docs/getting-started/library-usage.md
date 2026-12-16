@@ -56,9 +56,10 @@ build.seed = 42;
 NmNetwork *net = nm_network_build(spec, &build);   /* NULL on error */
 ```
 
-`seed = 0` keeps the library's current random state. A non-zero seed also
-reseeds the library-wide generator used for weight initialization, so build
-networks one after another when you need reproducible runs.
+With a non-zero seed the initial weights depend only on that seed, so
+networks with different seeds can be built in parallel and stay
+reproducible. `seed = 0` draws them from the process-wide random state
+(`nm_set_seed` in the legacy API).
 
 ## Training
 
@@ -70,7 +71,7 @@ nm_network_fit(net, inputs, &targets, &fit, progress_callback, user_data);
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `loss` | `NM_LOSS_NONE` | none selects cross-entropy when targets are given, MSE for an autoencoder |
+| `loss` | `NM_LOSS_NONE` | cross-entropy if the network ends in Softmax, mean squared error otherwise (regression, autoencoders) |
 | `optimizer` | `NM_OPT_SGD` | `SGD`, `MOMENTUM`, `RMSPROP`, `ADAM` |
 | `learning_rate` | `0.1` | Adam usually wants `0.001` to `0.01` |
 | `batch_size` | `32` | rows per update |
@@ -80,9 +81,9 @@ nm_network_fit(net, inputs, &targets, &fit, progress_callback, user_data);
 
 Things to know:
 
-- **Say the loss for regression.** With `NM_LOSS_NONE` and targets the library
-  trains and reports cross-entropy, which is meaningless on continuous values
-  (the reported loss can go negative). Set `fit.loss = NM_LOSS_MSE`.
+- **The default loss follows the output layer.** `NM_LOSS_NONE` picks
+  cross-entropy after Softmax and mean squared error after any other output
+  (also Sigmoid). Name the loss when you want something else.
 - **Order your data before `validation_split`.** The held-out rows are the
   last ones. If your file is sorted by class or by time, shuffle it first.
 - **The progress callback costs a forward pass.** It receives the loss on the
@@ -142,7 +143,9 @@ if (!net) {
 
 The message stays until the next failing call on the same thread.
 Statuses: `INVALID_ARGUMENT`, `IO_ERROR`, `ALLOC_FAILED`, `FORMAT_ERROR`,
-`UNSUPPORTED_TYPE`, `INTERNAL_ERROR`. The library never aborts the program on
+`UNSUPPORTED_TYPE`, `INTERNAL_ERROR`; `nm_status_string(status)` names them.
+The internal logger also writes details to stderr; `nm_set_log_level`
+(`NM_LOG_OFF` for silence) controls that. The library never aborts the program on
 bad input. Most checks name the offending argument and sizes.
 
 ## Threads
@@ -159,5 +162,5 @@ bad input. Most checks name the offending argument and sizes.
 ## Reproducibility
 
 Same seed, same data, `deterministic = true` (the default) give the same
-weights. Build and train sequentially if you need that guarantee for several
-networks, because the initial weights come from a library-wide generator.
+weights, also when several networks are built at the same time on different
+threads.

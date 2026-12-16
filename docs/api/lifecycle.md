@@ -37,7 +37,7 @@ NmStatus nm_spec_flatten(NmSpec *spec);
 
 ```c
 typedef struct {
-  uint64_t seed;        /* 0: keep the library's random state */
+  uint64_t seed;        /* weights depend only on it; 0: global state */
   bool deterministic;   /* same seed and data give the same weights */
   NmBackendType backend;
 } NmBuildOptions;
@@ -47,9 +47,11 @@ typedef struct {
 `backend = NM_BACKEND_AUTO`. Passing `NULL` to `nm_network_build` means the
 defaults.
 
-A non-zero seed calls the library-wide `nm_set_seed`, so initial weights of
-networks built later depend on the seed of the last non-zero build. The seed
-also drives the shuffling in `nm_network_fit` of that network.
+A non-zero seed belongs to the network: its initial weights depend only on
+the seed, never on other networks or on `nm_set_seed`, so parallel builds
+are reproducible. `seed = 0` draws the weights from the process-wide random
+state. The seed also drives the shuffling in `nm_network_fit` of that
+network.
 
 ## Build
 

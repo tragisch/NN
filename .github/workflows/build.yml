@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [master]
+    tags: ["v*"]
   pull_request:
     branches: [master]
 
@@ -25,3 +26,20 @@ jobs:
 
       - name: Run library tests
         run: bazel test //app/nm_lib/...
+
+      - name: Run API tests with ASan/UBSan
+        run: bazel test --config=dev //app/nm_lib:test_nm_api //app/nm_lib:test_nm
+
+      # What a user without Bazel does: nm_lib's include directory only (no
+      # mMatrix headers) and the self-contained static archive.
+      - name: Link against the static archive without Bazel
+        run: |
+          bazel build //app/nm_lib/ffi:nm_api_static
+          clang -O2 -std=c11 -Wall -Werror app/nm_lib/tests/static_link_probe.c \
+            -Iapp/nm_lib/include \
+            bazel-bin/app/nm_lib/ffi/libnm_api_static.a \
+            -framework Accelerate -framework Metal \
+            -framework MetalPerformanceShaders \
+            -framework MetalPerformanceShadersGraph -framework Foundation \
+            -o static_link_probe
+          ./static_link_probe

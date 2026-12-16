@@ -663,3 +663,159 @@ void test_fixed_batch_models_take_any_number_of_examples(void) {
   TEST_ASSERT_EQUAL(NM_STATUS_INVALID_ARGUMENT, nm_network_predict_batches(m, inputs, 2, &out));
   nm_network_free(m);
 }
+
+/* ---- Release 0.1: seeds, default loss, runtime settings ---------------- */
+
+void nm_set_seed(uint64_t seed); /* legacy nm.h: the process-wide state */
+
+static void predict_2x2(NmNetwork *m, float out[4]) {
+  float x[4] = {0.5f, -0.5f, 1.0f, 2.0f};
+  NmTensor p;
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_network_predict(m, nm_tensor_2d(x, 2, 2), &p));
+  memcpy(out, p.data, 4 * sizeof(float));
+  nm_tensor_free(&p);
+}
+
+void test_seed_does_not_depend_on_the_global_random_state(void) {
+  NmSpec *spec = classifier_spec();
+  float ref[4], again[4];
+  NmNetwork *a = build_seeded(spec, 99);
+  predict_2x2(a, ref);
+  nm_set_seed(123456789);
+  NmNetwork *b = build_seeded(spec, 99);
+  predict_2x2(b, again);
+  TEST_ASSERT_EQUAL_MEMORY(ref, again, sizeof(ref));
+  nm_network_free(a);
+  nm_network_free(b);
+  nm_spec_free(spec);
+}
+
+typedef struct {
+  const NmSpec *spec;
+  uint64_t seed;
+  float ref[4];
+  int mismatches;
+} SeedJob;
+
+static void *build_many(void *arg) {
+  SeedJob *job = arg;
+  for (int i = 0; i < 25; ++i) {
+    NmBuildOptions b = nm_build_options_default();
+    b.seed = job->seed;
+    NmNetwork *m = nm_network_build(job->spec, &b);
+    float got[4];
+    predict_2x2(m, got);
+    if (memcmp(got, job->ref, sizeof(got)) != 0)
+      job->mismatches++;
+    nm_network_free(m);
+  }
+  return NULL;
+}
+
+void test_parallel_builds_with_different_seeds_are_reproducible(void) {
+  NmSpec *spec = classifier_spec();
+  SeedJob jobs[4];
+  for (int i = 0; i < 4; ++i) {
+    jobs[i] = (SeedJob){.spec = spec, .seed = (uint64_t)(100 + i % 2)};
+    NmNetwork *m = build_seeded(spec, jobs[i].seed);
+    predict_2x2(m, jobs[i].ref);
+    nm_network_free(m);
+  }
+  TEST_ASSERT_TRUE(memcmp(jobs[0].ref, jobs[1].ref, sizeof(jobs[0].ref)) != 0);
+  pthread_t threads[4];
+  for (int i = 0; i < 4; ++i)
+    pthread_create(&threads[i], NULL, build_many, &jobs[i]);
+  for (int i = 0; i < 4; ++i)
+    pthread_join(threads[i], NULL);
+  for (int i = 0; i < 4; ++i)
+    TEST_ASSERT_EQUAL_INT(0, jobs[i].mismatches);
+  nm_spec_free(spec);
+}
+
+static int min_loss(const NmProgress *p, void *user) {
+  float *lowest = user;
+  if (p->loss < *lowest)
+    *lowest = p->loss;
+  return 0;
+}
+
+void test_default_loss_is_mse_for_regression(void) {
+  enum { N = 64 };
+  float x[N], y[N];
+  for (size_t i = 0; i < N; ++i) {
+    x[i] = -1.0f + 2.0f * (float)i / (N - 1);
+    y[i] = x[i] * x[i] - 0.3f;
+  }
+  NmSpec *spec = nm_spec_new((NmShape){.ndim = 1, .dims = {1}});
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_spec_dense(spec, 16, NM_ACT_TANH));
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_spec_dense(spec, 1, NM_ACT_NONE));
+  NmNetwork *m = build_seeded(spec, 11);
+  NmFitOptions f = nm_fit_options_default();
+  f.epochs = 20;
+  float lowest = INFINITY;
+  TEST_ASSERT_EQUAL_MESSAGE(NM_STATUS_OK,
+                            nm_network_fit(m, nm_tensor_2d(x, N, 1), T2(y, N, 1),
+                                           &f, min_loss, &lowest),
+                            nm_last_error());
+  /* Cross-entropy on regression targets went negative; MSE cannot. */
+  TEST_ASSERT_TRUE(lowest >= 0.0f);
+  NmMetrics none, mse;
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_network_evaluate(m, nm_tensor_2d(x, N, 1),
+                                                      nm_tensor_2d(y, N, 1),
+                                                      NM_LOSS_NONE, &none));
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_network_evaluate(m, nm_tensor_2d(x, N, 1),
+                                                      nm_tensor_2d(y, N, 1),
+                                                      NM_LOSS_MSE, &mse));
+  TEST_ASSERT_EQUAL_FLOAT(mse.loss, none.loss);
+  nm_network_free(m);
+  nm_spec_free(spec);
+}
+
+void test_default_loss_is_cross_entropy_after_softmax(void) {
+  enum { N = 60 };
+  float x[N * 2], y[N * 2];
+  blobs(N, x, y);
+  NmSpec *spec = classifier_spec();
+  NmNetwork *m = build_seeded(spec, 5);
+  NmMetrics none, ce;
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_network_evaluate(m, nm_tensor_2d(x, N, 2),
+                                                      nm_tensor_2d(y, N, 2),
+                                                      NM_LOSS_NONE, &none));
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_network_evaluate(m, nm_tensor_2d(x, N, 2),
+                                                      nm_tensor_2d(y, N, 2),
+                                                      NM_LOSS_CROSS_ENTROPY, &ce));
+  TEST_ASSERT_EQUAL_FLOAT(ce.loss, none.loss);
+  TEST_ASSERT_TRUE(none.accuracy >= 0.0f);
+  nm_network_free(m);
+  nm_spec_free(spec);
+}
+
+void test_status_strings(void) {
+  TEST_ASSERT_EQUAL_STRING("ok", nm_status_string(NM_STATUS_OK));
+  TEST_ASSERT_EQUAL_STRING("invalid argument",
+                           nm_status_string(NM_STATUS_INVALID_ARGUMENT));
+  TEST_ASSERT_EQUAL_STRING("internal error", nm_status_string((NmStatus)99));
+}
+
+void test_runtime_settings_keep_training_working(void) {
+  enum { N = 40 };
+  float x[N * 2], y[N * 2];
+  blobs(N, x, y);
+  nm_set_num_threads(1);
+  nm_set_log_level(NM_LOG_OFF);
+  NmSpec *spec = classifier_spec();
+  NmNetwork *m = build_seeded(spec, 3);
+  NmFitOptions f = nm_fit_options_default();
+  f.epochs = 3;
+  TEST_ASSERT_EQUAL(NM_STATUS_OK,
+                    nm_network_fit(m, nm_tensor_2d(x, N, 2), T2(y, N, 2), &f, NULL, NULL));
+  /* Errors still reach nm_last_error() with the log silenced. */
+  f.epochs = 0;
+  TEST_ASSERT_EQUAL(NM_STATUS_INVALID_ARGUMENT,
+                    nm_network_fit(m, nm_tensor_2d(x, N, 2), T2(y, N, 2), &f, NULL, NULL));
+  TEST_ASSERT_TRUE(strlen(nm_last_error()) > 0);
+  nm_set_log_level(NM_LOG_TRACE);
+  nm_set_num_threads(0);
+  nm_network_free(m);
+  nm_spec_free(spec);
+}
