@@ -129,6 +129,11 @@ typedef struct {
   float beta1;
   float beta2;
   float epsilon;
+  /* Decoupled weight decay (AdamW style) on weights, not on biases; 0: off. */
+  float weight_decay;
+  /* Each parameter tensor's gradient is scaled down to this L2 norm when it
+   * is longer (per tensor, like Keras `clipnorm`); 0: off. */
+  float clip_norm;
 } NmOptimizerConfig;
 
 typedef enum {

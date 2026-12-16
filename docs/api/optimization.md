@@ -1,38 +1,29 @@
 # Optimization with a Trained Network
 
-`nm_lib` trains and runs networks; it is not an optimizer toolkit. A common
-pattern still works well: train a network as a **surrogate** of an expensive
-function, then search for its minimum or maximum by evaluating the network.
+`nm_lib` trains and runs networks; it is not an optimizer toolkit, but it has
+the pieces that optimization around a network needs.
 
 ## What the API gives you
 
-- `nm_network_predict` evaluates many points in one call (a batch). This is
-  the efficient way to scan a grid or a random population.
-- `nm_network_fit` can be called again with new data (active learning, a
-  refinement loop around the real function).
-- Weights and the network structure can be saved and reloaded
-  ([Serialization](serialization.md)).
-
-## What it does not give you
-
-These are the gaps you will hit when you move from classification to
-optimization:
-
-| Missing | Consequence |
+| Need | Function |
 | --- | --- |
-| Gradient of the output with respect to the **input** | use finite differences, or a gradient-free search |
-| Custom loss function (weighted MSE, Huber, physics residuals) | only `MSE` and `CROSS_ENTROPY`; reshape or weight your targets instead |
-| One training step on one batch | `fit` runs whole epochs over a fixed dataset |
-| Direct access to the weights as a vector | cannot drive CMA-ES, L-BFGS and similar from outside |
-| Weight decay, gradient clipping, learning-rate schedules | optimizer settings are `optimizer` and `learning_rate` only |
-| Regression metrics (MAE, R²) | compute them from `predict` |
+| Evaluate many points at once | `nm_network_predict` on a batch |
+| Gradient of the output with respect to the **input** | `nm_network_input_gradient` |
+| Your own objective while training (weighted MSE, Huber, physics residuals) | `NmFitOptions.loss_fn` |
+| One update on one batch, your own loop and schedule | `nm_network_train_step` |
+| The weights as a vector, for CMA-ES, Nelder-Mead, evolution, warm starts | `nm_network_get_weights`, `nm_network_set_weights` |
+| Weight decay, gradient clipping | `NmFitOptions.weight_decay`, `clip_norm` |
+| Loading and scaling data | `nm_data_load_csv`, `nm_data_standardize` ([Data](data.md)) |
 
-They are known, and they are the planned next steps for the library.
+Still missing: the gradient with respect to the **weights** as a vector (for
+L-BFGS on the weights), learning-rate schedules inside `fit` (use
+`train_step`), and regression metrics such as MAE or R² (compute them from
+`predict`).
 
 ## Example: minimize a learned curve
 
 Train on samples of `f(x) = sin(3x) + 0.5x`, scan a grid in one batch, then
-refine with central differences:
+refine with the gradient with respect to the input:
 
 ```c
 #include "nm_api.h"
@@ -88,11 +79,14 @@ int main(void) {
   nm_tensor_free(&out);
   printf("grid:   x = %.3f  f = %.3f\n", xm, surrogate(net, xm));
 
-  /* 2. Refine with central differences and plain gradient descent. */
-  const float h = 1e-2f, step = 0.05f;
+  /* 2. Refine with the exact input gradient and plain gradient descent. */
+  const float step = 0.05f;
   for (int it = 0; it < 100; ++it) {
-    float g = (surrogate(net, xm + h) - surrogate(net, xm - h)) / (2.0f * h);
-    xm -= step * g;
+    NmTensor grad;
+    if (nm_network_input_gradient(net, nm_tensor_2d(&xm, 1, 1), NULL, &grad) !=
+        NM_STATUS_OK) return 1;
+    xm -= step * grad.data[0];
+    nm_tensor_free(&grad);
     if (xm < -2.0f) xm = -2.0f;
     if (xm > 2.0f) xm = 2.0f;
   }
@@ -106,8 +100,8 @@ int main(void) {
 Output:
 
 ```text
-grid:   x = -0.560  f = -1.274
-refined: x = -0.558  f = -1.274  (true f = -1.274)
+grid:   x = -0.580  f = -1.259
+refined: x = -0.577  f = -1.259  (true f = -1.276)
 ```
 
 ## Practical notes
@@ -116,11 +110,25 @@ refined: x = -0.558  f = -1.274  (true f = -1.274)
   values with very different scales make small networks train badly.
 - **A surrogate is only trustworthy where it saw data.** Clamp the search to
   the training range, as above, or add a margin check.
-- **Finite differences cost two predicts per dimension.** For more than a
-  handful of dimensions, prefer a population-based search that evaluates a
-  whole batch per generation.
+- **One input gradient call covers all dimensions** and a whole batch of
+  starting points: pass several rows to descend from several starts at once.
 - **Use `tanh` for smooth functions.** ReLU networks produce piecewise-linear
-  surrogates with many flat or kinked regions, which confuses finite
-  differences.
+  surrogates with many flat or kinked regions, so their gradients jump.
+
+## Weights for an outside optimizer
+
+Gradient-free optimizers work on the weights as one vector:
+
+```c
+size_t n = nm_network_parameter_count(net);
+float *w = malloc(n * sizeof(float));
+nm_network_get_weights(net, w, n);          /* start point */
+/* ... the optimizer proposes w ... */
+nm_network_set_weights(net, w, n);
+NmMetrics m;
+nm_network_evaluate(net, x, y, NM_LOSS_NONE, &m);   /* fitness: m.loss */
+```
+
+`set_weights` restarts the optimizer state of later `fit` calls.
 - For `predict` in a tight loop, keep one network per thread
   ([Library Usage](../getting-started/library-usage.md#threads)).

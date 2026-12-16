@@ -273,7 +273,10 @@ cc_library(
 
 cc_library(
     name = "nm_engine_c",
-    srcs = ["src/nm_engine_c.c"],
+    srcs = [
+        "src/nm_engine_c.c",
+        "src/nm_engine_c_internal.h",
+    ],
     hdrs = ["include/nm_engine_c.h"],
     includes = ["include"],
     visibility = ["//visibility:public"],
@@ -287,7 +290,11 @@ cc_library(
 
 cc_library(
     name = "nm_api",
-    srcs = ["src/nm_api.c"],
+    srcs = [
+        "src/nm_api.c",
+        "src/nm_api_data.c",
+        "src/nm_api_internal.h",
+    ],
     hdrs = [
         "include/nm_api.h",
         "include/module.modulemap",
@@ -423,6 +430,14 @@ unity_test(
     srcs = ["tests/test_nm_api.c"],
     my_config = ["tests/my_config.yml"],
     data = glob(["tests/fixtures/conformance/*"]),
+    deps = ["//app/nm_lib:nm_api"],
+    tags = ["smoke"],
+)
+
+unity_test(
+    name = "test_nm_api_optim",
+    srcs = ["tests/test_nm_api_optim.c"],
+    my_config = ["tests/my_config.yml"],
     deps = ["//app/nm_lib:nm_api"],
     tags = ["smoke"],
 )

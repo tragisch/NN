@@ -21,22 +21,66 @@ typedef struct {
   size_t epochs;
   bool shuffle;
   float validation_split;
+  float weight_decay;   /* decoupled (AdamW style), weights only; 0: off */
+  float clip_norm;      /* per-tensor gradient norm limit; 0: off */
+  NmLossFn loss_fn;     /* your own loss, replaces `loss`; NULL: off */
+  void *loss_user;      /* passed to loss_fn */
 } NmFitOptions;
 ```
 
-Defaults: `NM_LOSS_NONE`, `NM_OPT_SGD`, `0.1`, `32`, `10`, `true`, `0`. See the
-table in [Library Usage](../getting-started/library-usage.md#training).
+Defaults: `NM_LOSS_NONE`, `NM_OPT_SGD`, `0.1`, `32`, `10`, `true`, `0`, `0`,
+`0`, `NULL`, `NULL`. See the table in
+[Library Usage](../getting-started/library-usage.md#training).
 
 ### Loss selection
 
-| `loss` | targets | used loss |
+| `loss` | output layer | used loss |
 | --- | --- | --- |
 | `NM_LOSS_MSE` | any | mean squared error |
 | `NM_LOSS_CROSS_ENTROPY` | any | cross-entropy |
-| `NM_LOSS_NONE` | given | cross-entropy |
-| `NM_LOSS_NONE` | `NULL` | mean squared error |
+| `NM_LOSS_NONE` | Softmax | cross-entropy |
+| `NM_LOSS_NONE` | anything else | mean squared error |
 
-Choose explicitly for regression: `NM_LOSS_MSE`.
+With `loss_fn` set, `loss` is ignored.
+
+### Your own loss
+
+```c
+typedef float (*NmLossFn)(const NmTensor *predictions, const NmTensor *targets,
+                          NmTensor *grad, void *user);
+```
+
+Called once per batch. Return the loss of the batch as the **mean over its
+rows** and write its gradient with respect to the predictions into `grad`
+(zeroed before the call, same shape as `predictions`). `targets` are the rows
+you passed to `fit` or `train_step` (the inputs when you passed none) and may
+have any number of columns, so they can carry weights, masks or extra data
+for physics residuals. A non-finite return value stops training with
+`NM_STATUS_INVALID_ARGUMENT`. Like the progress callback it runs on the
+training thread while the network is locked.
+
+```c
+/* Mean squared error with a weight per row: targets are {value, weight}. */
+static float weighted_mse(const NmTensor *p, const NmTensor *t, NmTensor *g,
+                          void *user) {
+  size_t rows = p->dims[0];
+  double loss = 0.0;
+  for (size_t i = 0; i < rows; ++i) {
+    float d = p->data[i] - t->data[2 * i], w = t->data[2 * i + 1];
+    loss += w * d * d;
+    g->data[i] = 2.0f * w * d / (float)rows;
+  }
+  return (float)(loss / (double)rows);
+}
+```
+
+### Weight decay and clipping
+
+- `weight_decay` shrinks weights (not biases) by `learning_rate *
+  weight_decay` of their value every step, independent of the gradient
+  (decoupled, as in AdamW). Typical values: `1e-4` to `1e-2`.
+- `clip_norm` scales each weight or bias gradient down to this L2 norm when
+  it is longer, separately per tensor (Keras `clipnorm`, not a global norm).
 
 ### Validation checks
 
@@ -71,6 +115,36 @@ pass `NULL` when you do not need them.
 Changing `loss` or `optimizer` between two `fit` calls creates a fresh
 engine for the network: the weights stay, the optimizer state restarts.
 Calling `fit` repeatedly with the same settings continues training.
+`weight_decay`, `clip_norm` and `loss_fn` apply per call and keep the state.
+
+## One training step
+
+```c
+NmStatus nm_network_train_step(NmNetwork *network, NmTensor inputs,
+                               const NmTensor *targets,
+                               const NmFitOptions *options, float *loss);
+```
+
+One optimizer update with all rows of `inputs` as one batch, for loops of your
+own: online learning, data that a simulation produces as you go, learning-rate
+schedules (change `options->learning_rate` between steps), early stopping with
+a snapshot of the best weights (`nm_network_get_weights`). It uses `loss`,
+`optimizer`, `learning_rate`, `weight_decay`, `clip_norm` and `loss_fn` and
+ignores `epochs`, `batch_size`, `shuffle` and `validation_split`. Steps and
+fits share the optimizer state as described above. `loss`, when not `NULL`,
+receives the batch loss before the update; that costs one forward pass.
+
+```c
+NmFitOptions opt = nm_fit_options_default();
+opt.optimizer = NM_OPT_ADAM;
+for (size_t step = 0; step < steps; ++step) {
+  opt.learning_rate = 0.01f / (1.0f + 0.001f * (float)step);
+  next_batch(&x, &y);                       /* your data source */
+  float loss;
+  if (nm_network_train_step(net, x, &y, &opt, &loss) != NM_STATUS_OK)
+    break;
+}
+```
 
 ## Predict
 
@@ -122,9 +196,34 @@ NmStatus nm_network_evaluate(const NmNetwork *model, NmTensor inputs,
                              NmTensor targets, NmLoss loss, NmMetrics *out);
 ```
 
-`loss` must be `NM_LOSS_MSE` or `NM_LOSS_CROSS_ENTROPY` (no automatic choice
-here). `accuracy` is the fraction of rows whose arg-max prediction equals the
+`loss` is `NM_LOSS_MSE`, `NM_LOSS_CROSS_ENTROPY` or `NM_LOSS_NONE` (chosen
+from the output layer as for `fit`). `accuracy` is the fraction of rows whose arg-max prediction equals the
 arg-max of the target for cross-entropy, and `-1` for MSE.
+
+## Gradients and weights
+
+```c
+NmStatus nm_network_input_gradient(const NmNetwork *network, NmTensor inputs,
+                                   const NmTensor *output_grad, NmTensor *out);
+NmStatus nm_network_get_weights(const NmNetwork *network, float *values,
+                                size_t count);
+NmStatus nm_network_set_weights(NmNetwork *network, const float *values,
+                                size_t count);
+```
+
+- `input_gradient` returns, per example, `(d output / d input)^T *
+  output_grad` with the shape of `inputs`. `output_grad` has one row per
+  example and one column per output; `NULL` means all ones, which for a
+  single output is plainly `d output / d input`. To minimize an objective
+  `J(output)` over the input, pass `dJ/d output`. Nothing in the network
+  changes. It works for layer chains (Dense, Conv2D, MaxPool2D, Flatten), not
+  for imported graphs that run on the interpreter.
+- `get_weights` and `set_weights` move all trainable values as one flat
+  vector of `nm_network_parameter_count()` floats: for built networks layer by
+  layer, weights (row-major) then biases. `set_weights` restarts the
+  optimizer state and is rejected for weights bound read-only.
+
+See [Optimization](optimization.md) for a worked example.
 
 ## Threading
 

@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `nm_network_train_step`: one optimizer update on one batch, for training
+  loops of your own.
+- `nm_network_input_gradient`: gradient of the output with respect to the
+  input (vector-Jacobian product), for layer chains.
+- `nm_network_get_weights` / `nm_network_set_weights`: all trainable values as
+  one flat vector.
+- `NmFitOptions.loss_fn` / `loss_user` (`NmLossFn`): a loss of your own; the
+  targets may have any width.
+- `NmFitOptions.weight_decay` (decoupled, weights only) and `clip_norm`
+  (per-tensor gradient norm); the same fields in `NmOptimizerConfig`.
+- Data helpers: `nm_data_load_csv`, `nm_data_columns`, `nm_data_one_hot`,
+  `nm_data_standardize`, `nm_data_standardize_with`, `nm_data_shuffle`.
+
+### Fixed
+
+- Training with mean squared error (or any non-cross-entropy loss) on a
+  Softmax output ignored the Softmax derivative; it is applied now.
+- Training with a built-in loss now rejects targets whose width differs from
+  the output instead of reading past them.
+
 ## 0.1.0 (2026-12-16)
 
 First tagged release of `nm_lib` and its user API, `nm_api.h`.

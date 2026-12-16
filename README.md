@@ -124,12 +124,16 @@ clang -O2 -std=c11 my_program.c \
 
 Details: [docs/getting-started/installation.md](docs/getting-started/installation.md).
 
-### Known limits
+### Scope and limits
 
-No CSV or data loader, no gradient with respect to the input, no custom loss,
-no single training step and no direct weight access. Optimization on a trained
-surrogate works through `predict` only
-([docs/api/optimization.md](docs/api/optimization.md)).
+For your own data and for optimization there are a CSV loader with
+standardization and one-hot labels, single training steps, your own loss
+function, weight decay and gradient clipping, the gradient with respect to the
+input and the weights as a flat vector
+([docs/api/data.md](docs/api/data.md),
+[docs/api/optimization.md](docs/api/optimization.md)). Not yet there: the
+gradient with respect to the weights as a vector, learning-rate schedules
+inside `fit`, and training of imported graphs that are not layer chains.
 `nm_set_num_threads` and `nm_set_log_level` set the thread count and how much
 the library writes to stderr.
 

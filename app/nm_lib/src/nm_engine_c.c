@@ -7,6 +7,7 @@
  */
 
 #include "nm_engine_c.h"
+#include "nm_engine_c_internal.h"
 #include "nm_frontend_internal.h"
 #include "nm_model_internal.h"
 #include <stdlib.h>
@@ -189,15 +190,11 @@ NmStatus nm_engine_c_bind_weights(NmEngineC *engine, NmGraphModel *graph,
   return status;
 }
 
-static NmStatus fit_prepared(NmEngineC *engine, const FloatMatrix *inputs,
-                             const FloatMatrix *targets,
-                             const NmTrainConfig *config) {
-  if (!inputs || !targets)
-    return NM_STATUS_INVALID_ARGUMENT;
+/* Checks that the prepared graph has a backward pass and describes its layers
+ * for the training loops. */
+static NmStatus trainable_for(const NmEngineC *engine, NmTrainable *out) {
   if (engine->interpreted)
     return NM_STATUS_UNSUPPORTED_TYPE; /* the interpreter has no backward pass */
-  if (engine->prepared_graph->binding)
-    return NM_STATUS_INVALID_ARGUMENT; /* weights are borrowed and read-only */
   for (size_t i = 0; i < engine->prepared_graph->value_count; ++i) {
     /* 16-bit graphs run promoted; training them needs real 16-bit kernels. */
     if (engine->prepared_graph->values[i].dtype != NM_IR_DTYPE_F32)
@@ -207,13 +204,57 @@ static NmStatus fit_prepared(NmEngineC *engine, const FloatMatrix *inputs,
     if (engine->exec_plan.steps[i].kind == NM_EXEC_STEP_ACTIVATION)
       return NM_STATUS_UNSUPPORTED_TYPE; /* no backward kernel */
   }
-  NmTrainable trainable = {.layers = engine->runtime.layers,
-                           .num_layers = engine->runtime.count,
-                           .input_shape = engine->exec_plan.input_shape,
-                           .loss_type = engine->config.loss_type,
-                           .training = &engine->training,
-                           .backend = engine->backend_ops};
+  *out = (NmTrainable){.layers = engine->runtime.layers,
+                       .num_layers = engine->runtime.count,
+                       .input_shape = engine->exec_plan.input_shape,
+                       .loss_type = engine->config.loss_type,
+                       .training = (NmTrainingState *)&engine->training,
+                       .backend = engine->backend_ops};
+  return NM_STATUS_OK;
+}
+
+static NmStatus fit_prepared(NmEngineC *engine, const FloatMatrix *inputs,
+                             const FloatMatrix *targets,
+                             const NmTrainConfig *config) {
+  if (!inputs || !targets)
+    return NM_STATUS_INVALID_ARGUMENT;
+  if (engine->prepared_graph->binding)
+    return NM_STATUS_INVALID_ARGUMENT; /* weights are borrowed and read-only */
+  NmTrainable trainable;
+  NmStatus status = trainable_for(engine, &trainable);
+  if (status != NM_STATUS_OK)
+    return status;
   return nm_train_fit(&trainable, inputs, targets, config);
+}
+
+void nm_engine_c_set_loss_fn(NmEngineC *engine, NmOutputGradFn fn,
+                             void *user) {
+  if (!engine)
+    return;
+  engine->training.output_grad = fn;
+  engine->training.output_grad_user = fn ? user : NULL;
+}
+
+NmStatus nm_engine_c_set_regularization(NmEngineC *engine, float weight_decay,
+                                        float clip_norm) {
+  if (!engine || !(weight_decay >= 0.0f) || !(clip_norm >= 0.0f))
+    return NM_STATUS_INVALID_ARGUMENT;
+  engine->training.optimizer_config.weight_decay = weight_decay;
+  engine->training.optimizer_config.clip_norm = clip_norm;
+  return NM_STATUS_OK;
+}
+
+NmStatus nm_engine_c_input_gradient(const NmEngineC *engine,
+                                    const FloatMatrix *inputs,
+                                    const FloatMatrix *output_grad,
+                                    FloatMatrix *out) {
+  if (!engine || !engine->prepared_graph || !inputs || !out)
+    return NM_STATUS_INVALID_ARGUMENT;
+  NmTrainable trainable;
+  NmStatus status = trainable_for(engine, &trainable);
+  if (status != NM_STATUS_OK)
+    return status;
+  return nm_train_input_gradient(&trainable, inputs, output_grad, out);
 }
 
 NmStatus nm_engine_c_fit(NmEngineC *engine, NmFrontendModel *model,
