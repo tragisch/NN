@@ -41,14 +41,14 @@ bazel_dep(name = "suitesparse", version = "7.12.3.bcr.1")
 # matio is not in BCR; use the tragisch/bazel-registry (configured in .bazelrc)
 bazel_dep(name = "matio", version = "1.5.27")
 
-# mmatrix is loaded as http_archive (not bazel_dep) because mmatrix@0.4.1's MODULE.bazel
+# mmatrix is loaded as http_archive (not bazel_dep) because mmatrix@0.4.2's MODULE.bazel
 # registers root-only extensions (toolchains_llvm, apple_cc) which fail when mmatrix
 # is a non-root module. See https://github.com/tragisch/bazel-registry/issues
 http_archive(
     name = "mmatrix",
-    sha256 = "5116266f2c52ccd31b73e33ff8746702d0529d5ad6f0de2f84afb5a5f0b8cf2a",
-    strip_prefix = "MMatrix-0.4.1",
-    urls = ["https://github.com/tragisch/MMatrix/archive/refs/tags/0.4.1.tar.gz"],
+    sha256 = "d5328f0f1cd23b3f62a88bda10c21717c041a29632e151f0d49a9bf671e54d1e",
+    strip_prefix = "MMatrix-0.4.2",
+    urls = ["https://github.com/tragisch/MMatrix/archive/refs/tags/0.4.2.tar.gz"],
 )
 
 #############################

@@ -157,7 +157,6 @@ NmStatus trainable_output_grad(const NmTrainable *t, const FloatMatrix *pred,
                                const FloatMatrix *target, FloatMatrix *grad,
                                bool shortcut, float *loss);
 /* Softmax vector-Jacobian product, row by row: g <- s * (g - sum(g * s)). */
-void softmax_backward_rows(const FloatMatrix *softmax, FloatMatrix *grad);
 NmStatus nm_train_fit(NmTrainable *t, const FloatMatrix *X, const FloatMatrix *Y,
                       const NmTrainConfig *cfg);
 /* Vector-Jacobian product with respect to the input: for every row of X,

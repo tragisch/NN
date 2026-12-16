@@ -17,6 +17,7 @@
  */
 
 #include "nm_model_internal.h"
+#include "st_interp.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -433,443 +434,125 @@ static bool infer_shape(const NmIrGraph *graph, const NmIrNode *node,
 
 /* ---- Kernels ------------------------------------------------------------ */
 
-static float apply_binary(uint8_t op, float a, float b) {
-  switch (op) {
-  case NM_IR_OP_ADD: return a + b;
-  case NM_IR_OP_SUB: return a - b;
-  case NM_IR_OP_MUL: return a * b;
-  default: return a / b;
-  }
+/* Borrowed mMatrix tensor over interpreter data, without allocating; a
+ * rank-0 value is one element of shape [1], which broadcasts the same way. */
+static bool tview(FloatTensor *t, const float *data, const NmIrShape *shape) {
+  static const size_t one = 1;
+  const size_t n = shape_numel(shape);
+  return tensor_init_borrowed_view(t, shape->ndim ? shape->ndim : 1,
+                                   shape->ndim ? shape->dims : &one,
+                                   (float *)data, n ? n : 1,
+                                   ST_LAYOUT_CONTIGUOUS);
 }
 
-/* Row kernels with the operation hoisted out of the loop, so they vectorize.
- * `sa`/`sb` are 1 for a row and 0 for a value repeated along it. */
-#define BINARY_ROW(NAME, A, B)                                                 \
-  static void NAME(uint8_t op, const float *a, const float *b, float *out,    \
-                   size_t n) {                                                 \
-    switch (op) {                                                              \
-    case NM_IR_OP_ADD:                                                         \
-      for (size_t i = 0; i < n; ++i)                                           \
-        out[i] = (A) + (B);                                                    \
-      break;                                                                   \
-    case NM_IR_OP_SUB:                                                         \
-      for (size_t i = 0; i < n; ++i)                                           \
-        out[i] = (A) - (B);                                                    \
-      break;                                                                   \
-    case NM_IR_OP_MUL:                                                         \
-      for (size_t i = 0; i < n; ++i)                                           \
-        out[i] = (A) * (B);                                                    \
-      break;                                                                   \
-    default:                                                                   \
-      for (size_t i = 0; i < n; ++i)                                           \
-        out[i] = (A) / (B);                                                    \
-      break;                                                                   \
-    }                                                                          \
-  }
-
-BINARY_ROW(binary_row, a[i], b[i])
-BINARY_ROW(binary_row_scalar_b, a[i], b[0])
-BINARY_ROW(binary_row_scalar_a, a[0], b[i])
-
-static void run_binary(uint8_t op, const float *a, const NmIrShape *sa,
+static bool run_binary(uint8_t op, const float *a, const NmIrShape *sa,
                        const float *b, const NmIrShape *sb, float *out,
                        const NmIrShape *so) {
-  size_t n = shape_numel(so);
-  size_t na = shape_numel(sa), nb = shape_numel(sb);
-  if (na == n && nb == n) {
-    binary_row(op, a, b, out, n);
-    return;
-  }
-  if (na == n && nb == 1) {
-    binary_row_scalar_b(op, a, b, out, n);
-    return;
-  }
-  if (na == n && nb > 0 && n % nb == 0 && sb->ndim <= so->ndim) {
-    /* b broadcasts along leading dimensions only (bias, scale): b's shape is
-     * a suffix of the output shape. */
-    bool suffix = true;
-    for (size_t i = 0; i < sb->ndim; ++i)
-      suffix = suffix && sb->dims[i] == so->dims[so->ndim - sb->ndim + i];
-    if (suffix) {
-      for (size_t i = 0; i < n; i += nb)
-        binary_row(op, a + i, b, out + i, nb);
-      return;
-    }
-  }
-  Walk w;
-  walk_init(&w, so, 2);
-  broadcast_strides(sa, w.d, w.stride[0]);
-  broadcast_strides(sb, w.d, w.stride[1]);
-  walk_finish(&w);
-  const size_t inner = walk_inner(&w), rows = walk_rows(&w);
-  const ptrdiff_t ta = w.stride[0][w.rank - 1], tb = w.stride[1][w.rank - 1];
-  for (size_t r = 0; r < rows; ++r, walk_next_row(&w), out += inner) {
-    const float *pa = a + w.offset[0], *pb = b + w.offset[1];
-    if (ta == 1 && tb == 1)
-      binary_row(op, pa, pb, out, inner);
-    else if (ta == 1 && tb == 0)
-      binary_row_scalar_b(op, pa, pb, out, inner);
-    else if (ta == 0 && tb == 1)
-      binary_row_scalar_a(op, pa, pb, out, inner);
-    else
-      for (size_t i = 0; i < inner; ++i)
-        out[i] = apply_binary(op, pa[(ptrdiff_t)i * ta], pb[(ptrdiff_t)i * tb]);
-  }
+  const StBinOp bin = op == NM_IR_OP_ADD   ? ST_BIN_ADD
+                      : op == NM_IR_OP_SUB ? ST_BIN_SUB
+                      : op == NM_IR_OP_MUL ? ST_BIN_MUL
+                                           : ST_BIN_DIV;
+  FloatTensor ta, tb, to;
+  return tview(&ta, a, sa) && tview(&tb, b, sb) && tview(&to, out, so) &&
+         st_binary_broadcast_into(bin, &ta, &tb, &to);
 }
 
-static float gelu_tanh(float x) {
-  const float k = 0.7978846f; /* sqrt(2 / pi) */
-  return 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x)));
-}
-
-/* e^x in f32 without branches on the data, so loops over it vectorize
- * (Cephes expf polynomial, within about 2 ulp; GraphIR's exp_f32). */
-static inline float exp_fast(float x) {
-  const float clamped = x > 88.0f ? 88.0f : x < -88.0f ? -88.0f : x;
-  const float n = roundf(clamped * 1.44269504f);
-  const float r = clamped - n * 0.693359375f - n * -2.12194440e-4f;
-  float series = 1.9875691e-4f;
-  series = series * r + 1.3981999e-3f;
-  series = series * r + 8.3334520e-3f;
-  series = series * r + 4.1665796e-2f;
-  series = series * r + 0.16666665f;
-  series = series * r + 0.5f;
-  union {
-    uint32_t bits;
-    float value;
-  } scale = {.bits = (uint32_t)((int32_t)n + 127) << 23};
-  const float y = (series * r * r + r + 1.0f) * scale.value;
-  return x < -87.3f ? 0.0f : y;
-}
-
-/* erf with an absolute error below 3e-7 (Numerical Recipes erfc
- * polynomial, as GraphIR's reference executor computes it). */
-static inline float erf_fast(float x) {
-  const float z = fabsf(x);
-  const float t = 1.0f / (1.0f + 0.5f * z);
-  float p = 0.17087277f;
-  p = p * t - 0.82215223f;
-  p = p * t + 1.48851587f;
-  p = p * t - 1.13520398f;
-  p = p * t + 0.27886807f;
-  p = p * t - 0.18628806f;
-  p = p * t + 0.09678418f;
-  p = p * t + 0.37409196f;
-  p = p * t + 1.00002368f;
-  p = p * t - 1.26551223f;
-  const float e = 1.0f - t * exp_fast(p - z * z);
-  return copysignf(e, x);
-}
-
-static float gelu_erf(float x) {
-  return 0.5f * x * (1.0f + erf_fast(x * 0.70710678f));
-}
-
-static void run_unary(const NmIrNode *node, const float *in, float *out,
+/* Activations run in place on the output with mMatrix's kernels (vForce on
+ * Apple); softmax normalizes each row of the last axis. */
+static bool run_unary(const NmIrNode *node, const float *in, float *out,
                       const NmIrShape *shape) {
-  size_t n = shape_numel(shape);
+  const size_t n = shape_numel(shape);
+  memcpy(out, in, n * sizeof(float));
+  const size_t cols = node->op_type == NM_IR_OP_SOFTMAX && shape->ndim
+                          ? shape->dims[shape->ndim - 1]
+                          : n;
+  FloatMatrix m = {.rows = n / cols, .cols = cols, .capacity = n, .values = out};
   switch (node->op_type) {
   case NM_IR_OP_RELU:
-    for (size_t i = 0; i < n; ++i)
-      out[i] = in[i] > 0.0f ? in[i] : 0.0f;
-    break;
+    return sm_apply_relu(&m);
   case NM_IR_OP_SIGMOID:
-    for (size_t i = 0; i < n; ++i)
-      out[i] = 1.0f / (1.0f + expf(-in[i]));
-    break;
+    return sm_apply_sigmoid(&m);
   case NM_IR_OP_TANH:
-    for (size_t i = 0; i < n; ++i)
-      out[i] = tanhf(in[i]);
-    break;
+    return sm_apply_tanh(&m);
   case NM_IR_OP_GELU:
-    if (node->cfg.gelu.exact) {
-      /* Several vectors at once hide the latency of the polynomials. */
-#pragma clang loop interleave_count(4)
-      for (size_t i = 0; i < n; ++i)
-        out[i] = gelu_erf(in[i]);
-    } else {
-      for (size_t i = 0; i < n; ++i)
-        out[i] = gelu_tanh(in[i]);
-    }
-    break;
-  case NM_IR_OP_SOFTMAX: {
-    size_t cols = shape->dims[shape->ndim - 1];
-    for (size_t row = 0; cols && row < n / cols; ++row) {
-      const float *x = in + row * cols;
-      float *y = out + row * cols;
-      float max = x[0];
-      for (size_t j = 1; j < cols; ++j)
-        max = fmaxf(max, x[j]);
-      float sum = 0.0f;
-      for (size_t j = 0; j < cols; ++j)
-        y[j] = exp_fast(x[j] - max);
-      for (size_t j = 0; j < cols; ++j)
-        sum += y[j];
-      const float inverse = 1.0f / sum;
-      for (size_t j = 0; j < cols; ++j)
-        y[j] *= inverse;
-    }
-    break;
-  }
+    return node->cfg.gelu.exact ? sm_apply_gelu_erf(&m) : sm_apply_gelu_tanh(&m);
+  case NM_IR_OP_SOFTMAX:
+    return sm_apply_softmax(&m);
   default:
-    break;
+    return false;
   }
-}
-
-static bool gemm(const float *a, const float *b, float *c, size_t m, size_t k,
-                 size_t n) {
-  FloatMatrix ma = {.rows = m, .cols = k, .capacity = m * k, .values = (float *)a};
-  FloatMatrix mb = {.rows = k, .cols = n, .capacity = k * n, .values = (float *)b};
-  FloatMatrix mc = {.rows = m, .cols = n, .capacity = m * n, .values = c};
-  return sm_gemm(&mc, 1.0f, &ma, SM_NO_TRANSPOSE, &mb, SM_NO_TRANSPOSE, 0.0f);
 }
 
 static bool run_matmul(const float *a, const NmIrShape *sa, const float *b,
                        const NmIrShape *sb, float *out, const NmIrShape *so) {
-  size_t m = sa->dims[sa->ndim - 2], k = sa->dims[sa->ndim - 1];
-  size_t n = sb->dims[sb->ndim - 1];
-  if (shape_numel(sb) == k * n) {
-    /* b is one matrix shared by every batch: a's batches stack into the rows
-     * of one product (a projection of [batch, tokens, features]). */
-    return gemm(a, b, out, shape_numel(sa) / k, k, n);
-  }
-  NmIrShape ba = {.ndim = sa->ndim - 2}, bb = {.ndim = sb->ndim - 2},
-            bo = {.ndim = so->ndim - 2};
-  memcpy(ba.dims, sa->dims, ba.ndim * sizeof(size_t));
-  memcpy(bb.dims, sb->dims, bb.ndim * sizeof(size_t));
-  memcpy(bo.dims, so->dims, bo.ndim * sizeof(size_t));
-  size_t da[DIMS], db[DIMS], d[DIMS];
-  pad_dims(&ba, da);
-  pad_dims(&bb, db);
-  pad_dims(&bo, d);
-  size_t batches = shape_numel(&bo);
-  for (size_t index = 0; index < batches; ++index) {
-    /* Decompose the output batch index and map it onto a and b. */
-    size_t rest = index, offset_a = 0, offset_b = 0, scale_a = 1, scale_b = 1;
-    for (size_t i = DIMS; i-- > 0;) {
-      size_t coordinate = rest % d[i];
-      rest /= d[i];
-      offset_a += (da[i] == 1 ? 0 : coordinate) * scale_a;
-      offset_b += (db[i] == 1 ? 0 : coordinate) * scale_b;
-      scale_a *= da[i];
-      scale_b *= db[i];
-    }
-    if (!gemm(a + offset_a * m * k, b + offset_b * k * n, out + index * m * n,
-              m, k, n))
-      return false;
-  }
-  return true;
+  FloatTensor ta, tb, to;
+  return tview(&ta, a, sa) && tview(&tb, b, sb) && tview(&to, out, so) &&
+         st_matmul_batched(&ta, &tb, &to);
 }
 
-/* Sum of `n` floats with eight partial sums, so the loop vectorizes. */
-static float sum8(const float *x, size_t n) {
-  float lanes[8] = {0.0f};
-  size_t j = 0;
-  for (; j + 8 <= n; j += 8)
-    for (size_t l = 0; l < 8; ++l)
-      lanes[l] += x[j + l];
-  float sum = 0.0f;
-  for (; j < n; ++j)
-    sum += x[j];
-  for (size_t l = 0; l < 8; ++l)
-    sum += lanes[l];
-  return sum;
-}
-
-static void run_layernorm(const NmIrNode *node, const float *in,
+static bool run_layernorm(const NmIrNode *node, const float *in,
                           const NmIrShape *shape, const float *scale,
                           const float *bias, float *out) {
-  size_t group = 1;
-  for (size_t i = shape->ndim - node->cfg.layernorm.norm_rank; i < shape->ndim;
-       ++i)
-    group *= shape->dims[i];
-  size_t groups = shape_numel(shape) / group;
-  for (size_t g = 0; g < groups; ++g) {
-    const float *x = in + g * group;
-    float *y = out + g * group;
-    const float mean = sum8(x, group) / (float)group;
-    /* y holds the centered values first. */
-    for (size_t j = 0; j < group; ++j)
-      y[j] = x[j] - mean;
-    float lanes[8] = {0.0f};
-    size_t j = 0;
-    for (; j + 8 <= group; j += 8)
-      for (size_t l = 0; l < 8; ++l)
-        lanes[l] += y[j + l] * y[j + l];
-    float variance = 0.0f;
-    for (; j < group; ++j)
-      variance += y[j] * y[j];
-    for (size_t l = 0; l < 8; ++l)
-      variance += lanes[l];
-    variance /= (float)group;
-    const float inverse = 1.0f / sqrtf(variance + node->cfg.layernorm.epsilon);
-    if (scale && bias) {
-      for (size_t i = 0; i < group; ++i)
-        y[i] = y[i] * inverse * scale[i] + bias[i];
-    } else {
-      for (size_t i = 0; i < group; ++i) {
-        float value = y[i] * inverse;
-        if (scale)
-          value *= scale[i];
-        if (bias)
-          value += bias[i];
-        y[i] = value;
-      }
-    }
-  }
-}
-
-static void run_conv2d_naive(const NmIrNode *node, const float *in,
-                       const NmIrShape *si, const float *weight,
-                       const NmIrShape *sw, const float *bias, float *out,
-                       const NmIrShape *so) {
-  size_t batch = si->dims[0], channels = si->dims[1], height = si->dims[2],
-         width = si->dims[3];
-  size_t filters = sw->dims[0], kh = sw->dims[2], kw = sw->dims[3];
-  size_t out_h = so->dims[2], out_w = so->dims[3];
-  size_t sh = node->cfg.conv2d.stride_h, sw_ = node->cfg.conv2d.stride_w;
-  size_t ph = node->cfg.conv2d.pad_h, pw = node->cfg.conv2d.pad_w;
-  for (size_t n = 0; n < batch; ++n)
-    for (size_t f = 0; f < filters; ++f)
-      for (size_t oy = 0; oy < out_h; ++oy)
-        for (size_t ox = 0; ox < out_w; ++ox) {
-          float sum = bias ? bias[f] : 0.0f;
-          for (size_t c = 0; c < channels; ++c)
-            for (size_t ky = 0; ky < kh; ++ky) {
-              size_t y = oy * sh + ky;
-              if (y < ph || y - ph >= height)
-                continue;
-              for (size_t kx = 0; kx < kw; ++kx) {
-                size_t x = ox * sw_ + kx;
-                if (x < pw || x - pw >= width)
-                  continue;
-                sum += in[((n * channels + c) * height + (y - ph)) * width +
-                          (x - pw)] *
-                       weight[((f * channels + c) * kh + ky) * kw + kx];
-              }
-            }
-          out[((n * filters + f) * out_h + oy) * out_w + ox] = sum;
-        }
-}
-
-static void run_maxpool2d_naive(const NmIrNode *node, const float *in,
-                          const NmIrShape *si, float *out,
-                          const NmIrShape *so) {
-  size_t planes = si->dims[0] * si->dims[1], height = si->dims[2],
-         width = si->dims[3];
-  size_t out_h = so->dims[2], out_w = so->dims[3];
-  for (size_t p = 0; p < planes; ++p)
-    for (size_t oy = 0; oy < out_h; ++oy)
-      for (size_t ox = 0; ox < out_w; ++ox) {
-        float max = -INFINITY;
-        for (size_t ky = 0; ky < node->cfg.maxpool2d.kernel_h; ++ky) {
-          size_t y = oy * node->cfg.maxpool2d.stride_h + ky;
-          if (y < node->cfg.maxpool2d.pad_h ||
-              y - node->cfg.maxpool2d.pad_h >= height)
-            continue;
-          for (size_t kx = 0; kx < node->cfg.maxpool2d.kernel_w; ++kx) {
-            size_t x = ox * node->cfg.maxpool2d.stride_w + kx;
-            if (x < node->cfg.maxpool2d.pad_w ||
-                x - node->cfg.maxpool2d.pad_w >= width)
-              continue;
-            float v = in[(p * height + (y - node->cfg.maxpool2d.pad_h)) * width +
-                         (x - node->cfg.maxpool2d.pad_w)];
-            max = v > max ? v : max;
-          }
-        }
-        out[(p * out_h + oy) * out_w + ox] = max;
-      }
-}
-
-
-/* Borrowed view of an interpreter buffer as an mMatrix tensor. */
-static FloatTensor *tensor_view(const float *data, const NmIrShape *shape) {
-  return st_create_with_data(shape->ndim, shape->dims, (float *)data,
-                             shape_numel(shape), false);
+  const size_t rank = node->cfg.layernorm.norm_rank;
+  NmIrShape group = {.ndim = 1, .dims = {1}};
+  for (size_t i = shape->ndim - rank; i < shape->ndim; ++i)
+    group.dims[0] *= shape->dims[i];
+  FloatTensor tx, tg, tb, to;
+  return tview(&tx, in, shape) && tview(&to, out, shape) &&
+         (!scale || tview(&tg, scale, &group)) &&
+         (!bias || tview(&tb, bias, &group)) &&
+         st_layernorm(&tx, scale ? &tg : NULL, bias ? &tb : NULL, rank,
+                      node->cfg.layernorm.epsilon, &to);
 }
 
 /* Convolution and pooling run on mMatrix kernels (GEMM, Metal for large
- * sizes); the reference loops above remain for anything they reject. */
-static void run_conv2d(const NmIrNode *node, const float *in,
+ * sizes). */
+static bool run_conv2d(const NmIrNode *node, const float *in,
                        const NmIrShape *si, const float *weight,
                        const NmIrShape *sw, const float *bias, float *out,
                        const NmIrShape *so) {
-  FloatTensor *x = tensor_view(in, si), *w = tensor_view(weight, sw);
-  FloatTensor *y = tensor_view(out, so);
   NmIrShape bias_shape = {.ndim = 1, .dims = {sw->dims[0]}};
-  FloatTensor *b = bias ? tensor_view(bias, &bias_shape) : NULL;
+  FloatTensor x, w, y, b;
   StConv2dParams params = st_conv2d_default_params();
   params.stride_h = node->cfg.conv2d.stride_h;
   params.stride_w = node->cfg.conv2d.stride_w;
   params.pad_h = node->cfg.conv2d.pad_h;
   params.pad_w = node->cfg.conv2d.pad_w;
-  bool ok = x && w && y && (!bias || b) &&
-            st_conv2d_nchw(x, w, b, &params, y);
-  st_destroy(x);
-  st_destroy(w);
-  st_destroy(y);
-  st_destroy(b);
-  if (!ok)
-    run_conv2d_naive(node, in, si, weight, sw, bias, out, so);
+  return tview(&x, in, si) && tview(&w, weight, sw) && tview(&y, out, so) &&
+         (!bias || tview(&b, bias, &bias_shape)) &&
+         st_conv2d_nchw(&x, &w, bias ? &b : NULL, &params, &y);
 }
 
-static void run_maxpool2d(const NmIrNode *node, const float *in,
+static bool run_maxpool2d(const NmIrNode *node, const float *in,
                           const NmIrShape *si, float *out,
                           const NmIrShape *so) {
-  FloatTensor *x = tensor_view(in, si), *y = tensor_view(out, so);
-  bool ok = x && y &&
-            st_maxpool2d_nchw(x, node->cfg.maxpool2d.kernel_h,
-                              node->cfg.maxpool2d.kernel_w,
-                              node->cfg.maxpool2d.stride_h,
-                              node->cfg.maxpool2d.stride_w,
-                              node->cfg.maxpool2d.pad_h,
-                              node->cfg.maxpool2d.pad_w, y, NULL);
-  st_destroy(x);
-  st_destroy(y);
-  if (!ok)
-    run_maxpool2d_naive(node, in, si, out, so);
+  FloatTensor x, y;
+  return tview(&x, in, si) && tview(&y, out, so) &&
+         st_maxpool2d_nchw(&x, node->cfg.maxpool2d.kernel_h,
+                           node->cfg.maxpool2d.kernel_w,
+                           node->cfg.maxpool2d.stride_h,
+                           node->cfg.maxpool2d.stride_w,
+                           node->cfg.maxpool2d.pad_h,
+                           node->cfg.maxpool2d.pad_w, &y, NULL);
 }
 
-static void run_transpose(const NmIrNode *node, const void *in,
-                          const NmIrShape *si, size_t elem, void *out,
-                          const NmIrShape *so) {
-  /* Stride in the input of each output axis. */
-  size_t in_stride[DIMS];
-  size_t running = 1;
-  for (size_t i = si->ndim; i-- > 0;) {
-    in_stride[i] = running;
-    running *= si->dims[i];
+static bool run_transpose(const NmIrNode *node, const void *in,
+                          const NmIrShape *si, size_t elem, void *out) {
+  if (si->ndim == 0) {
+    memcpy(out, in, elem);
+    return true;
   }
-  Walk w;
-  walk_init(&w, so, 1);
-  size_t offset = DIMS - so->ndim;
-  for (size_t i = offset; i < DIMS; ++i)
-    w.stride[0][i] = (ptrdiff_t)in_stride[node->cfg.transpose.perm[i - offset]];
-  walk_copy(&w, in, elem, out);
+  return st_permute_copy_into_bytes(in, si->ndim, si->dims,
+                                    node->cfg.transpose.perm, elem, out);
 }
 
-/* Gathers slices along the axis; negative indices count from the end. */
+/* Gathers slices along the axis; negative indices count from the end. An
+ * index out of range fails before anything is written. */
 static bool run_gather(const NmIrNode *node, const void *data,
                        const NmIrShape *sd, size_t elem,
                        const int64_t *indices, size_t count, void *out) {
-  size_t axis = node->cfg.gather.axis, outer = 1, inner = 1;
-  for (size_t i = 0; i < axis; ++i)
-    outer *= sd->dims[i];
-  for (size_t i = axis + 1; i < sd->ndim; ++i)
-    inner *= sd->dims[i];
-  const int64_t dim = (int64_t)sd->dims[axis];
-  const size_t bytes = inner * elem;
-  uint8_t *dst = out;
-  for (size_t o = 0; o < outer; ++o)
-    for (size_t j = 0; j < count; ++j) {
-      int64_t index = indices[j] < 0 ? indices[j] + dim : indices[j];
-      if (index < 0 || index >= dim)
-        return false;
-      memcpy(dst, (const uint8_t *)data + (o * (size_t)dim + (size_t)index) * bytes,
-             bytes);
-      dst += bytes;
-    }
-  return true;
+  return st_gather_bytes(data, sd->ndim, sd->dims, indices, count,
+                         node->cfg.gather.axis, elem, out);
 }
 
 static void run_equal(uint8_t dtype, const void *a, const NmIrShape *sa,
@@ -1009,39 +692,19 @@ static void run_slice(const NmIrNode *node, const void *in,
   walk_copy(&w, in, elem, out);
 }
 
-static void run_reducemax(const NmIrNode *node, const float *in,
-                          const NmIrShape *si, float *out,
-                          const NmIrShape *so) {
-  /* Walk the input; the output offset stands still along reduced axes. */
+/* The output keeps its element order with the reduced axes kept as 1, so
+ * mMatrix reduces with keepdims into the same buffer either way. A NaN in a
+ * group makes that group's maximum NaN (mMatrix does not drop NaNs). */
+static bool run_reducemax(const NmIrNode *node, const float *in,
+                          const NmIrShape *si, float *out) {
   NmIrShape kept = *si;
   for (size_t i = 0; i < si->ndim; ++i) {
     if (node->cfg.axes.axes & (1u << i))
       kept.dims[i] = 1;
   }
-  Walk w;
-  walk_init(&w, si, 2);
-  broadcast_strides(&kept, w.d, w.stride[0]);
-  broadcast_strides(si, w.d, w.stride[1]);
-  walk_finish(&w);
-  for (size_t i = 0; i < shape_numel(so); ++i)
-    out[i] = -INFINITY;
-  const size_t inner = walk_inner(&w), rows = walk_rows(&w);
-  const ptrdiff_t to = w.stride[0][w.rank - 1];
-  for (size_t r = 0; r < rows; ++r, walk_next_row(&w)) {
-    const float *x = in + w.offset[1]; /* the input row is contiguous */
-    float *y = out + w.offset[0];
-    if (to == 0) {
-      float max = *y;
-      for (size_t i = 0; i < inner; ++i)
-        max = x[i] > max ? x[i] : max;
-      *y = max;
-    } else {
-      for (size_t i = 0; i < inner; ++i) {
-        float *slot = y + (ptrdiff_t)i * to;
-        *slot = x[i] > *slot ? x[i] : *slot;
-      }
-    }
-  }
+  FloatTensor x, y;
+  return tview(&x, in, si) && tview(&y, out, &kept) &&
+         st_reduce_max_into(&x, node->cfg.axes.axes, true, &y);
 }
 
 static void run_range(const NmIrNode *node, uint8_t dtype, void *out,
@@ -1277,10 +940,14 @@ static NmStatus run_node(Run *run, size_t index, bool compute, bool release_inpu
   run->owned[id] = true;
   const uint8_t op = node->op_type;
   const float *f[NM_IR_MAX_NODE_INPUTS] = {src[0], src[1], src[2]};
-  if (is_unary(op)) {
-    run_unary(node, f[0], out, &shape);
+  if (count == 0) {
+    /* Nothing to compute for an empty result. */
+  } else if (is_unary(op)) {
+    if (!run_unary(node, f[0], out, &shape))
+      return NM_STATUS_INTERNAL_ERROR;
   } else if (is_binary(op)) {
-    run_binary(op, f[0], &in[0], f[1], &in[1], out, &shape);
+    if (!run_binary(op, f[0], &in[0], f[1], &in[1], out, &shape))
+      return NM_STATUS_INTERNAL_ERROR;
   } else {
     switch (op) {
     case NM_IR_OP_MATMUL:
@@ -1288,7 +955,8 @@ static NmStatus run_node(Run *run, size_t index, bool compute, bool release_inpu
         return NM_STATUS_INTERNAL_ERROR;
       break;
     case NM_IR_OP_TRANSPOSE:
-      run_transpose(node, src[0], &in[0], elem, out, &shape);
+      if (!run_transpose(node, src[0], &in[0], elem, out))
+        return NM_STATUS_INTERNAL_ERROR;
       break;
     case NM_IR_OP_RESHAPE:
     case NM_IR_OP_SQUEEZE:
@@ -1296,15 +964,19 @@ static NmStatus run_node(Run *run, size_t index, bool compute, bool release_inpu
       memcpy(out, src[0], count * elem);
       break;
     case NM_IR_OP_LAYERNORM:
-      run_layernorm(node, f[0], &in[0], node->input_count > 1 ? f[1] : NULL,
-                    node->input_count > 2 ? f[2] : NULL, out);
+      if (!run_layernorm(node, f[0], &in[0],
+                         node->input_count > 1 ? f[1] : NULL,
+                         node->input_count > 2 ? f[2] : NULL, out))
+        return NM_STATUS_INTERNAL_ERROR;
       break;
     case NM_IR_OP_CONV2D:
-      run_conv2d(node, f[0], &in[0], f[1], &in[1],
-                 node->input_count > 2 ? f[2] : NULL, out, &shape);
+      if (!run_conv2d(node, f[0], &in[0], f[1], &in[1],
+                      node->input_count > 2 ? f[2] : NULL, out, &shape))
+        return NM_STATUS_INTERNAL_ERROR;
       break;
     case NM_IR_OP_MAXPOOL2D:
-      run_maxpool2d(node, f[0], &in[0], out, &shape);
+      if (!run_maxpool2d(node, f[0], &in[0], out, &shape))
+        return NM_STATUS_INTERNAL_ERROR;
       break;
     case NM_IR_OP_GATHER:
       if (!run_gather(node, src[0], &in[0], elem, src[1], shape_numel(&in[1]),
@@ -1336,7 +1008,8 @@ static NmStatus run_node(Run *run, size_t index, bool compute, bool release_inpu
       run_slice(node, src[0], &in[0], elem, out, &shape);
       break;
     case NM_IR_OP_REDUCEMAX:
-      run_reducemax(node, f[0], &in[0], out, &shape);
+      if (!run_reducemax(node, f[0], &in[0], out))
+        return NM_STATUS_INTERNAL_ERROR;
       break;
     case NM_IR_OP_RANGE:
       run_range(node, dtype, out, count);
