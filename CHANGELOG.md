@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-16)
 
 First tagged release of `nm_lib` and its user API, `nm_api.h`.
 
