@@ -382,7 +382,10 @@ static bool custom_loss(const FloatMatrix *pred, const FloatMatrix *target,
   NmTensor t = nm_tensor_2d(target->values, target->rows, target->cols);
   NmTensor g = nm_tensor_2d(grad->values, grad->rows, grad->cols);
   *loss = model->loss_fn(&p, &t, &g, model->loss_user);
-  if (!isfinite(*loss)) {
+  bool finite = isfinite(*loss);
+  for (size_t i = 0, n = pred->rows * pred->cols; finite && i < n; ++i)
+    finite = isfinite(grad->values[i]);
+  if (!finite) {
     model->loss_failed = true;
     return false;
   }
@@ -465,8 +468,10 @@ static NmStatus training_setup(NmNetwork *model, const char *fn,
     set_error("%s: learning_rate must be positive", fn);
     return NM_STATUS_INVALID_ARGUMENT;
   }
-  if (!(opts->weight_decay >= 0.0f) || !(opts->clip_norm >= 0.0f)) {
-    set_error("%s: weight_decay and clip_norm must be 0 or positive", fn);
+  if (!(opts->weight_decay >= 0.0f) || !isfinite(opts->weight_decay) ||
+      !(opts->clip_norm >= 0.0f)) {
+    set_error("%s: weight_decay must be finite and weight_decay and clip_norm "
+              "0 or positive", fn);
     return NM_STATUS_INVALID_ARGUMENT;
   }
   if (!tensor_view(inputs, "inputs", x))
@@ -528,6 +533,13 @@ static NmStatus fit_locked(NmNetwork *model, NmTensor inputs,
     set_error("nm_network_fit: validation_split must be in [0, 1)");
     return NM_STATUS_INVALID_ARGUMENT;
   }
+  /* Checked before training_setup, which already changes the engine. */
+  size_t all_rows = inputs.ndim >= 1 ? inputs.dims[0] : 0;
+  size_t val_rows = (size_t)((double)all_rows * (double)opts.validation_split);
+  if (all_rows > 0 && all_rows == val_rows) {
+    set_error("nm_network_fit: no training rows left after validation_split");
+    return NM_STATUS_INVALID_ARGUMENT;
+  }
   FloatMatrix x;
   FloatMatrix y;
   NmLoss loss;
@@ -535,13 +547,7 @@ static NmStatus fit_locked(NmNetwork *model, NmTensor inputs,
                                    targets, &x, &y, &loss);
   if (status != NM_STATUS_OK)
     return status;
-
-  size_t val_rows = (size_t)((double)x.rows * (double)opts.validation_split);
   size_t train_rows = x.rows - val_rows;
-  if (train_rows == 0) {
-    set_error("nm_network_fit: no training rows left after validation_split");
-    return NM_STATUS_INVALID_ARGUMENT;
-  }
 
   /* Training rows are copied once so that shuffling never touches the caller's
    * data. Without shuffle the caller's memory is used directly. */
@@ -560,6 +566,7 @@ static NmStatus fit_locked(NmNetwork *model, NmTensor inputs,
       free(xs);
       free(ys);
       free(perm);
+      training_done(model);
       set_error("nm_network_fit: out of memory");
       return NM_STATUS_ALLOC_FAILED;
     }
@@ -596,7 +603,7 @@ static NmStatus fit_locked(NmNetwork *model, NmTensor inputs,
     if (status != NM_STATUS_OK) {
       if (model->loss_failed)
         set_error("nm_network_fit: the loss function returned a non-finite "
-                  "value in epoch %zu", epoch);
+                  "loss or gradient in epoch %zu", epoch);
       else
         set_error("nm_network_fit: training failed in epoch %zu (%s)", epoch,
                   status_text(status));
@@ -612,7 +619,7 @@ static NmStatus fit_locked(NmNetwork *model, NmTensor inputs,
       if (status != NM_STATUS_OK) {
         set_error("nm_network_fit: cannot compute the loss (%s)",
                   model->loss_failed ? "the loss function returned a "
-                                       "non-finite value"
+                                       "non-finite loss or gradient"
                                      : status_text(status));
         break;
       }
@@ -656,7 +663,7 @@ static NmStatus train_step_locked(NmNetwork *model, NmTensor inputs,
     if (status != NM_STATUS_OK)
       set_error("nm_network_train_step: cannot compute the loss (%s)",
                 model->loss_failed ? "the loss function returned a "
-                                     "non-finite value"
+                                     "non-finite loss or gradient"
                                    : status_text(status));
   }
   if (status == NM_STATUS_OK) {
@@ -669,7 +676,7 @@ static NmStatus train_step_locked(NmNetwork *model, NmTensor inputs,
     if (status != NM_STATUS_OK)
       set_error("nm_network_train_step: %s",
                 model->loss_failed ? "the loss function returned a "
-                                     "non-finite value"
+                                     "non-finite loss or gradient"
                                    : status_text(status));
   }
   training_done(model);

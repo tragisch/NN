@@ -8,12 +8,21 @@
 
 /* Data helpers of nm_api.h: CSV loading, column selection, one-hot labels,
  * standardization and shuffling. Plain C, no engine involved. */
+/* strtof_l and newlocale: GNU extensions on glibc, xlocale on Apple. */
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "nm_api_internal.h"
 #include <errno.h>
+#include <locale.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 #define set_error nm_api_set_error
 
@@ -38,6 +47,10 @@ static char *read_text(const char *path, size_t *size) {
   if (text) {
     text[length] = '\0';
     *size = (size_t)length;
+    if (*size >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0) { /* UTF-8 BOM */
+      memmove(text, text + 3, *size - 2);
+      *size -= 3;
+    }
   }
   return text;
 }
@@ -90,32 +103,69 @@ static size_t count_fields(const char *line, char delimiter) {
   return n;
 }
 
-/* Parses one field [begin, end) as a float, ignoring surrounding blanks and
- * one pair of double quotes. */
-static bool parse_field(const char *begin, const char *end, float *out) {
-  while (begin < end && (*begin == ' ' || *begin == '\t'))
-    ++begin;
-  while (end > begin && (end[-1] == ' ' || end[-1] == '\t'))
-    --end;
-  if (end - begin >= 2 && *begin == '"' && end[-1] == '"') {
-    ++begin;
-    --end;
+/* Numbers are read in the C locale, whatever locale the program set: "1.5"
+ * stays 1.5 under de_DE. */
+static locale_t g_c_locale;
+static pthread_once_t g_c_locale_once = PTHREAD_ONCE_INIT;
+static void make_c_locale(void) {
+  g_c_locale = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+}
+
+/* Trims blanks and one pair of double quotes from [*begin, *end). */
+static void trim_field(const char **begin, const char **end) {
+  while (*begin < *end && (**begin == ' ' || **begin == '\t'))
+    ++*begin;
+  while (*end > *begin && ((*end)[-1] == ' ' || (*end)[-1] == '\t'))
+    --*end;
+  if (*end - *begin >= 2 && **begin == '"' && (*end)[-1] == '"') {
+    ++*begin;
+    --*end;
   }
-  if (begin == end)
-    return false;
-  char buffer[64];
+}
+
+/* Parses one field [begin, end) as a finite decimal float. */
+static bool parse_field(const char *begin, const char *end, float *out) {
+  trim_field(&begin, &end);
+  char buffer[128];
   size_t len = (size_t)(end - begin);
-  if (len >= sizeof(buffer))
-    return false;
+  if (len == 0 || len >= sizeof(buffer) || memchr(begin, 'x', len) ||
+      memchr(begin, 'X', len))
+    return false; /* empty, absurdly long, or hexadecimal */
   memcpy(buffer, begin, len);
   buffer[len] = '\0';
+  pthread_once(&g_c_locale_once, make_c_locale);
   char *stop = NULL;
   errno = 0;
-  float value = strtof(buffer, &stop);
-  if (stop != buffer + len || errno == ERANGE)
+  float value = g_c_locale ? strtof_l(buffer, &stop, g_c_locale)
+                           : strtof(buffer, &stop);
+  /* ERANGE on underflow still gives a usable 0 or subnormal; on overflow the
+   * value is infinite and rejected with nan and inf below. */
+  if (stop != buffer + len || !isfinite(value))
     return false;
   *out = value;
   return true;
+}
+
+/* Whether a field starts like a number (a header field does not). */
+static bool looks_numeric(const char *begin, const char *end) {
+  trim_field(&begin, &end);
+  return begin < end && (strchr("0123456789+-.", *begin) != NULL);
+}
+
+/* A first line is a header when at least one field does not start like a
+ * number; a numeric-looking line that does not parse is an error. */
+static bool is_header(const char *line, char delimiter) {
+  const char *start = line;
+  for (;;) {
+    const char *end = strchr(start, delimiter);
+    if (!end)
+      end = start + strlen(start);
+    if (!looks_numeric(start, end))
+      return true;
+    if (!*end)
+      return false;
+    start = end + 1;
+  }
 }
 
 /* Parses all fields of a line into row[0 .. cols). On failure *bad_col is the
@@ -177,10 +227,18 @@ NmStatus nm_data_load_csv(const char *path, char delimiter, NmTensor *out) {
       if (!probe)
         break;
       size_t bad = 0;
-      header = !parse_row(line, delimiter, cols, probe, &bad);
       first_data_line = line_no;
-      if (header)
-        continue;
+      if (!parse_row(line, delimiter, cols, probe, &bad)) {
+        header = is_header(line, delimiter);
+        if (header)
+          continue;
+        set_error("nm_data_load_csv: %s line %zu column %zu is not a number",
+                  path, line_no, bad);
+        free(probe);
+        free(copy);
+        free(text);
+        return NM_STATUS_FORMAT_ERROR;
+      }
     } else if (count_fields(line, delimiter) != cols) {
       set_error("nm_data_load_csv: %s line %zu has %zu values, expected %zu",
                 path, line_no, count_fields(line, delimiter), cols);

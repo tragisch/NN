@@ -50,14 +50,19 @@ typedef float (*NmLossFn)(const NmTensor *predictions, const NmTensor *targets,
                           NmTensor *grad, void *user);
 ```
 
-Called once per batch. Return the loss of the batch as the **mean over its
+Called once per batch, and also once on the training rows and once on the
+validation rows after every epoch when `fit` has a progress callback, and
+once more in `train_step` when you ask for its loss: keep no per-call state
+that assumes one call per batch. Return the loss of the batch as the **mean over its
 rows** and write its gradient with respect to the predictions into `grad`
 (zeroed before the call, same shape as `predictions`). `targets` are the rows
 you passed to `fit` or `train_step` (the inputs when you passed none) and may
 have any number of columns, so they can carry weights, masks or extra data
 for physics residuals. A non-finite return value stops training with
-`NM_STATUS_INVALID_ARGUMENT`. Like the progress callback it runs on the
-training thread while the network is locked.
+`NM_STATUS_INVALID_ARGUMENT`; so does a non-finite value in `grad`. Like the
+progress callback it runs on the training thread while the network is
+locked: calling any `nm_network_*` function on the same network from inside
+it deadlocks.
 
 ```c
 /* Mean squared error with a weight per row: targets are {value, weight}. */

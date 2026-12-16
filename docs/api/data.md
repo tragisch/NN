@@ -20,9 +20,13 @@ NmStatus nm_data_shuffle(NmTensor *x, NmTensor *y, uint64_t seed);
 `nm_data_load_csv` reads a file of numbers into a `rows x columns` table.
 
 - `delimiter` `0` picks `,`, `;` or tab from the first line.
-- A first line that is not all numbers is the header and is skipped.
+- The first line is a header (and skipped) when one of its fields does not
+  start like a number (a digit, sign or `.`). A first line that looks numeric
+  but does not parse is an error, not a header.
+- Numbers are decimal and read in the C locale (`1.5`, never `1,5`) whatever
+  locale the program set. `nan`, `inf` and hexadecimal values are rejected.
 - Blank lines and lines starting with `#` are skipped; values may be wrapped
-  in double quotes; `\r\n` line ends work.
+  in double quotes; `\r\n` line ends and a UTF-8 byte order mark work.
 - Every row needs the same number of values. Errors name the line and the
   column, e.g. `line 7 column 3 is not a number`.
 - Text columns (category names) are not supported: encode them as numbers
@@ -41,8 +45,14 @@ nm_data_columns(&table, 4, 1, &labels);   /* class 0, 1, 2 */
 nm_data_one_hot(&labels, 0, &y);          /* -> 3 columns */
 nm_data_shuffle(&x, &y, 42);              /* files are often sorted */
 
+/* fit's validation_split = 0.2 holds out the last 20 % of the rows: take
+ * mean/std from the training rows only, then apply them to the rest. */
+size_t n = x.dims[0], n_train = n - (size_t)((double)n * 0.2);
+NmTensor x_train = {x.data, 2, {n_train, 4}};
+NmTensor x_val = {x.data + n_train * 4, 2, {n - n_train, 4}};
 float mean[4], std[4];
-nm_data_standardize(&x, mean, std);       /* keep mean/std for new data */
+nm_data_standardize(&x_train, mean, std); /* keep mean/std for new data */
+nm_data_standardize_with(&x_val, mean, std);
 /* later: nm_data_standardize_with(&x_new, mean, std); */
 ```
 

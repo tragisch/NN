@@ -10,6 +10,7 @@
 #include "nm_engine_c_internal.h"
 #include "nm_frontend_internal.h"
 #include "nm_model_internal.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -204,6 +205,11 @@ static NmStatus trainable_for(const NmEngineC *engine, NmTrainable *out) {
     if (engine->exec_plan.steps[i].kind == NM_EXEC_STEP_ACTIVATION)
       return NM_STATUS_UNSUPPORTED_TYPE; /* no backward kernel */
   }
+  /* The layer backward pass has the Softmax Jacobian only at the output. */
+  for (size_t i = 0; i + 1 < engine->runtime.count; ++i) {
+    if (engine->runtime.layers[i].activation == NM_ACT_SOFTMAX)
+      return NM_STATUS_UNSUPPORTED_TYPE;
+  }
   *out = (NmTrainable){.layers = engine->runtime.layers,
                        .num_layers = engine->runtime.count,
                        .input_shape = engine->exec_plan.input_shape,
@@ -237,7 +243,8 @@ void nm_engine_c_set_loss_fn(NmEngineC *engine, NmOutputGradFn fn,
 
 NmStatus nm_engine_c_set_regularization(NmEngineC *engine, float weight_decay,
                                         float clip_norm) {
-  if (!engine || !(weight_decay >= 0.0f) || !(clip_norm >= 0.0f))
+  if (!engine || !(weight_decay >= 0.0f) || !isfinite(weight_decay) ||
+      !(clip_norm >= 0.0f))
     return NM_STATUS_INVALID_ARGUMENT;
   engine->training.optimizer_config.weight_decay = weight_decay;
   engine->training.optimizer_config.clip_norm = clip_norm;

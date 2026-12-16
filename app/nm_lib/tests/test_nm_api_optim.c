@@ -10,7 +10,9 @@
  * steps, input gradients, caller-defined losses, weight decay, gradient
  * clipping, CSV loading and the data helpers. */
 #include "nm_api.h"
+#include <locale.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -675,6 +677,114 @@ void test_built_in_loss_rejects_targets_of_the_wrong_width(void) {
                     nm_network_fit(n, nm_tensor_2d(g_x, N, 2), &yt, &f, NULL, NULL));
   TEST_ASSERT_EQUAL(NM_STATUS_INVALID_ARGUMENT,
                     nm_network_train_step(n, nm_tensor_2d(g_x, N, 2), &yt, &f, NULL));
+  nm_network_free(n);
+  nm_spec_free(spec);
+}
+
+/* ---- Review follow-ups -------------------------------------------------- */
+
+void test_csv_first_line_is_data_or_error_not_silently_header(void) {
+  const char *path = temp_path("c.csv");
+  NmTensor t;
+  /* A UTF-8 byte order mark is not part of the first number. */
+  write_text(path, "\xEF\xBB\xBF" "1,2\n3,4\n");
+  TEST_ASSERT_EQUAL_MESSAGE(NM_STATUS_OK, nm_data_load_csv(path, 0, &t),
+                            nm_last_error());
+  TEST_ASSERT_EQUAL_size_t(2, t.dims[0]);
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, t.data[0]);
+  nm_tensor_free(&t);
+  /* A typo in the first row is an error, not a header. */
+  write_text(path, "1,2x\n3,4\n");
+  TEST_ASSERT_EQUAL(NM_STATUS_FORMAT_ERROR, nm_data_load_csv(path, 0, &t));
+  TEST_ASSERT_NOT_NULL(strstr(nm_last_error(), "line 1 column 2"));
+  /* Underflow reads as a tiny number; nan, inf and hex are rejected. */
+  write_text(path, "1e-40,2\n");
+  TEST_ASSERT_EQUAL_MESSAGE(NM_STATUS_OK, nm_data_load_csv(path, 0, &t),
+                            nm_last_error());
+  TEST_ASSERT_EQUAL_size_t(1, t.dims[0]);
+  TEST_ASSERT_TRUE(t.data[0] >= 0.0f && t.data[0] < 1e-30f);
+  nm_tensor_free(&t);
+  write_text(path, "1,2\nnan,4\n");
+  TEST_ASSERT_EQUAL(NM_STATUS_FORMAT_ERROR, nm_data_load_csv(path, 0, &t));
+  write_text(path, "1,2\n3,inf\n");
+  TEST_ASSERT_EQUAL(NM_STATUS_FORMAT_ERROR, nm_data_load_csv(path, 0, &t));
+  write_text(path, "1,2\n0x10,4\n");
+  TEST_ASSERT_EQUAL(NM_STATUS_FORMAT_ERROR, nm_data_load_csv(path, 0, &t));
+}
+
+void test_csv_ignores_the_program_locale(void) {
+  const char *path = temp_path("d.csv");
+  write_text(path, "1.5,2\n3,4\n");
+  const char *names[] = {"de_DE.UTF-8", "de_DE", "fr_FR.UTF-8"};
+  bool switched = false;
+  for (size_t i = 0; i < 3 && !switched; ++i)
+    switched = setlocale(LC_NUMERIC, names[i]) != NULL;
+  NmTensor t;
+  NmStatus status = nm_data_load_csv(path, 0, &t);
+  setlocale(LC_NUMERIC, "C");
+  if (!switched)
+    TEST_IGNORE_MESSAGE("no comma-decimal locale installed");
+  TEST_ASSERT_EQUAL_MESSAGE(NM_STATUS_OK, status, nm_last_error());
+  TEST_ASSERT_EQUAL_size_t(2, t.dims[0]);
+  TEST_ASSERT_EQUAL_FLOAT(1.5f, t.data[0]);
+  nm_tensor_free(&t);
+}
+
+void test_hidden_softmax_is_rejected(void) {
+  NmSpec *s = nm_spec_new((NmShape){.ndim = 1, .dims = {3}});
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_spec_dense(s, 4, NM_ACT_SOFTMAX));
+  TEST_ASSERT_EQUAL(NM_STATUS_OK, nm_spec_dense(s, 2, NM_ACT_NONE));
+  NmNetwork *n = build(s, 21);
+  float x[3] = {0.1f, -0.2f, 0.3f}, y[2] = {0.0f, 1.0f}, g[3];
+  NmTensor yt = nm_tensor_2d(y, 1, 2);
+  NmTensor gt = nm_tensor_2d(g, 1, 3);
+  NmFitOptions f = nm_fit_options_default();
+  TEST_ASSERT_EQUAL(NM_STATUS_UNSUPPORTED_TYPE,
+                    nm_network_input_gradient(n, nm_tensor_2d(x, 1, 3), NULL, &gt));
+  TEST_ASSERT_EQUAL(NM_STATUS_UNSUPPORTED_TYPE,
+                    nm_network_train_step(n, nm_tensor_2d(x, 1, 3), &yt, &f, NULL));
+  nm_network_free(n);
+  nm_spec_free(s);
+}
+
+void test_infinite_weight_decay_is_rejected(void) {
+  NmSpec *spec = mlp(2, 3, 1, NM_ACT_NONE);
+  NmNetwork *n = build(spec, 22);
+  NmFitOptions f = nm_fit_options_default();
+  f.weight_decay = INFINITY;
+  float x[2] = {1.0f, 2.0f};
+  TEST_ASSERT_EQUAL(NM_STATUS_INVALID_ARGUMENT,
+                    nm_network_train_step(n, nm_tensor_2d(x, 1, 2), NULL, &f, NULL));
+  TEST_ASSERT_NOT_NULL(strstr(nm_last_error(), "weight_decay"));
+  nm_network_free(n);
+  nm_spec_free(spec);
+}
+
+static float nan_grad(const NmTensor *p, const NmTensor *t, NmTensor *g,
+                      void *user) {
+  (void)t;
+  (void)user;
+  g->data[nm_tensor_numel(p) - 1] = NAN;
+  return 1.0f;
+}
+
+void test_own_loss_with_non_finite_gradient_stops_training(void) {
+  regression_data();
+  NmSpec *spec = mlp(2, 4, 1, NM_ACT_NONE);
+  NmNetwork *n = build(spec, 23);
+  size_t count;
+  float *before = weights_of(n, &count);
+  NmFitOptions f = nm_fit_options_default();
+  f.loss_fn = nan_grad;
+  NmTensor yt = nm_tensor_2d(g_y, N, 1);
+  TEST_ASSERT_EQUAL(NM_STATUS_INVALID_ARGUMENT,
+                    nm_network_train_step(n, nm_tensor_2d(g_x, N, 2), &yt, &f, NULL));
+  TEST_ASSERT_NOT_NULL(strstr(nm_last_error(), "gradient"));
+  float *after = weights_of(n, &count);
+  for (size_t i = 0; i < count; ++i)
+    TEST_ASSERT_TRUE(isfinite(after[i]));
+  free(before);
+  free(after);
   nm_network_free(n);
   nm_spec_free(spec);
 }

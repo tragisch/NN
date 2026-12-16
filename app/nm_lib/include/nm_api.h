@@ -131,11 +131,14 @@ void nm_network_free(NmNetwork *NM_NULLABLE model);
 /* A loss of your own (NmFitOptions.loss_fn). Called once per batch with the
  * network's predictions and the targets you passed (the inputs when you
  * passed none), one row per example; the targets may have any number of
- * columns. Return the loss of the batch as the MEAN over its rows and write
- * its gradient with respect to the predictions into `grad` (same shape as
- * the predictions, zeroed before the call). A non-finite return value stops
- * training with NM_STATUS_INVALID_ARGUMENT. The call runs on the training
- * thread. */
+ * columns. It is also called to report losses: on the training and the
+ * validation rows after each epoch when fit has a progress callback, and
+ * once more in train_step when its `loss` is wanted. Return the loss of the
+ * batch as the MEAN over its rows and write its gradient with respect to the
+ * predictions into `grad` (same shape as the predictions, zeroed before the
+ * call). A non-finite loss or gradient stops training with
+ * NM_STATUS_INVALID_ARGUMENT. The call runs on the training thread while the
+ * network is locked: do not call nm_network_* on the same network from it. */
 typedef float (*NmLossFn)(const NmTensor *NM_NONNULL predictions,
                           const NmTensor *NM_NONNULL targets,
                           NmTensor *NM_NONNULL grad, void *NM_NULLABLE user);

@@ -116,7 +116,8 @@ bool optimizer_config_valid(NmOptimizerConfig cfg) {
   }
   if (cfg.type == NM_OPT_ADAM && (cfg.beta1 <= 0.0f || cfg.beta1 >= 1.0f))
     return false;
-  if (!(cfg.weight_decay >= 0.0f) || !(cfg.clip_norm >= 0.0f))
+  if (!(cfg.weight_decay >= 0.0f) || !isfinite(cfg.weight_decay) ||
+      !(cfg.clip_norm >= 0.0f))
     return false;
   return true;
 }

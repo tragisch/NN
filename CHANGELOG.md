@@ -17,6 +17,18 @@
 - Data helpers: `nm_data_load_csv`, `nm_data_columns`, `nm_data_one_hot`,
   `nm_data_standardize`, `nm_data_standardize_with`, `nm_data_shuffle`.
 
+### Changed
+
+- `NmOptimizerConfig` (`nm.h`, `nm_types.h`) gained `weight_decay` and
+  `clip_norm`, so its size changed: rebuild code that uses it and start from
+  `nm_optimizer_defaults()` instead of filling the struct field by field.
+  Legacy `.nmb` model files do not store the two fields; they are 0 after
+  loading.
+- Training and the input gradient reject a Softmax that is not the last layer
+  (`NM_STATUS_UNSUPPORTED_TYPE`): its derivative was ignored there.
+- `nm_data_load_csv` reads numbers in the C locale and reports a first line
+  that looks numeric but does not parse instead of skipping it as a header.
+
 ### Fixed
 
 - Training with mean squared error (or any non-cross-entropy loss) on a
