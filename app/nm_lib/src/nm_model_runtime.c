@@ -89,7 +89,7 @@ bool compile_uses_softmax_ce_shortcut(const NmSeq *m, NmLoss loss_type) {
 }
 
 NmOptimizerConfig optimizer_defaults_internal(void) {
-  NmOptimizerConfig cfg;
+  NmOptimizerConfig cfg = {0};
   cfg.type = NM_OPT_ADAM;
   cfg.learning_rate = 1e-3f;
   cfg.momentum = 0.9f;
@@ -115,6 +115,9 @@ bool optimizer_config_valid(NmOptimizerConfig cfg) {
     return false;
   }
   if (cfg.type == NM_OPT_ADAM && (cfg.beta1 <= 0.0f || cfg.beta1 >= 1.0f))
+    return false;
+  if (!(cfg.weight_decay >= 0.0f) || !isfinite(cfg.weight_decay) ||
+      !(cfg.clip_norm >= 0.0f))
     return false;
   return true;
 }
@@ -656,9 +659,23 @@ bool exec_trace_push(NmExecTrace *t, NmLayerType layer_type,
 
 bool optimizer_apply_array(const NmOptimizerConfig *cfg, uint64_t step,
                            NmOptSlot *slot, float *params, const float *grads,
-                           size_t n, float grad_scale) {
+                           size_t n, float grad_scale, bool is_bias) {
   if (!cfg || !params || !grads || n == 0)
     return false;
+  /* Learning rate 0: a backward pass for gradients only (input gradient),
+   * nothing is updated and no optimizer state is touched. */
+  if (cfg->learning_rate == 0.0f)
+    return true;
+
+  if (cfg->clip_norm > 0.0f) {
+    double sq = 0.0;
+    for (size_t i = 0; i < n; ++i)
+      sq += (double)grads[i] * (double)grads[i];
+    double norm = sqrt(sq) * fabs((double)grad_scale);
+    if (norm > (double)cfg->clip_norm)
+      grad_scale = (float)((double)grad_scale * (double)cfg->clip_norm / norm);
+  }
+  const float decay = is_bias ? 0.0f : cfg->weight_decay;
 
   bool need_m = (cfg->type == NM_OPT_MOMENTUM || cfg->type == NM_OPT_ADAM);
   bool need_v = (cfg->type == NM_OPT_RMSPROP || cfg->type == NM_OPT_ADAM);
@@ -668,34 +685,36 @@ bool optimizer_apply_array(const NmOptimizerConfig *cfg, uint64_t step,
   const float lr = cfg->learning_rate;
   switch (cfg->type) {
   case NM_OPT_SGD:
-    return sv_optim_sgd(params, grads, n, lr, grad_scale, 0.0f);
+    return sv_optim_sgd(params, grads, n, lr, grad_scale, decay);
   case NM_OPT_MOMENTUM:
     return sv_optim_momentum(params, grads, slot->m, n, lr, cfg->momentum,
-                             grad_scale, 0.0f);
+                             grad_scale, decay);
   case NM_OPT_RMSPROP:
     return sv_optim_rmsprop(params, grads, slot->v, n, lr, cfg->beta2,
-                            cfg->epsilon, grad_scale, 0.0f);
+                            cfg->epsilon, grad_scale, decay);
   case NM_OPT_ADAM:
     return sv_optim_adam(params, grads, slot->m, slot->v, n, lr, cfg->beta1,
-                         cfg->beta2, cfg->epsilon, step, grad_scale, 0.0f);
+                         cfg->beta2, cfg->epsilon, step, grad_scale, decay);
   }
   return false;
 }
 
 bool optimizer_apply_matrix(const NmOptimizerConfig *cfg, uint64_t step,
                             NmOptSlot *slot, FloatMatrix *param,
-                            const FloatMatrix *grad, float grad_scale) {
+                            const FloatMatrix *grad, float grad_scale,
+                            bool is_bias) {
   if (!param || !grad || param->rows != grad->rows || param->cols != grad->cols)
     return false;
   return optimizer_apply_array(cfg, step, slot, param->values, grad->values,
-                               param->rows * param->cols, grad_scale);
+                               param->rows * param->cols, grad_scale, is_bias);
 }
 
 bool optimizer_apply_tensor(const NmOptimizerConfig *cfg, uint64_t step,
                             NmOptSlot *slot, FloatTensor *param,
-                            const FloatTensor *grad, float grad_scale) {
+                            const FloatTensor *grad, float grad_scale,
+                            bool is_bias) {
   if (!param || !grad || param->numel != grad->numel)
     return false;
   return optimizer_apply_array(cfg, step, slot, param->values, grad->values,
-                               param->numel, grad_scale);
+                               param->numel, grad_scale, is_bias);
 }

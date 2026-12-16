@@ -114,13 +114,15 @@ bool exec_trace_push(NmExecTrace *t, NmLayerType layer_type,
 
 bool optimizer_apply_array(const NmOptimizerConfig *cfg, uint64_t step,
                            NmOptSlot *slot, float *params, const float *grads,
-                           size_t n, float grad_scale);
+                           size_t n, float grad_scale, bool is_bias);
 bool optimizer_apply_matrix(const NmOptimizerConfig *cfg, uint64_t step,
                             NmOptSlot *slot, FloatMatrix *param,
-                            const FloatMatrix *grad, float grad_scale);
+                            const FloatMatrix *grad, float grad_scale,
+                            bool is_bias);
 bool optimizer_apply_tensor(const NmOptimizerConfig *cfg, uint64_t step,
                             NmOptSlot *slot, FloatTensor *param,
-                            const FloatTensor *grad, float grad_scale);
+                            const FloatTensor *grad, float grad_scale,
+                            bool is_bias);
 
 /* Process-wide runtime settings behind nm_api.h. count == 0 restores the
  * default thread count; a level outside log.c's LOG_TRACE..LOG_FATAL
@@ -144,8 +146,27 @@ const NmLayerOps *layer_ops_for_type(NmLayerType type);
 bool trainable_is_dense_only(const NmTrainable *t);
 bool trainable_weights_are_f32(const NmTrainable *t);
 bool trainable_uses_softmax_ce_shortcut(const NmTrainable *t);
+/* Gradient of the loss with respect to the network output for one batch, in
+ * the convention of the backward pass (summed over the rows; the optimizer
+ * divides by the batch size). Uses the caller's loss when one is set, else
+ * prediction - target (the fused Softmax/cross-entropy gradient under the
+ * shortcut, or the MSE gradient). A Softmax output outside the shortcut gets
+ * its Jacobian applied here, because the layer backward treats Softmax as
+ * the identity. *loss (optional) receives the batch loss. */
+NmStatus trainable_output_grad(const NmTrainable *t, const FloatMatrix *pred,
+                               const FloatMatrix *target, FloatMatrix *grad,
+                               bool shortcut, float *loss);
+/* Softmax vector-Jacobian product, row by row: g <- s * (g - sum(g * s)). */
+void softmax_backward_rows(const FloatMatrix *softmax, FloatMatrix *grad);
 NmStatus nm_train_fit(NmTrainable *t, const FloatMatrix *X, const FloatMatrix *Y,
                       const NmTrainConfig *cfg);
+/* Vector-Jacobian product with respect to the input: for every row of X,
+ * out = (d output / d input)^T * G, with G one row per example and as many
+ * columns as the output (G == NULL: all ones, the gradient of the summed
+ * output). Changes no weight and no optimizer state. out is X->rows by
+ * X->cols and allocated by the caller. */
+NmStatus nm_train_input_gradient(const NmTrainable *t, const FloatMatrix *X,
+                                 const FloatMatrix *G, FloatMatrix *out);
 NmStatus layer_runtime_build(NmLayerRuntime *runtime, const NmIrGraph *graph,
                              const NmExecPlan *plan);
 void layer_runtime_destroy(NmLayerRuntime *runtime);

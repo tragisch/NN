@@ -147,28 +147,27 @@ static NmStatus model_train_one_epoch(NmTrainable *t, const FloatMatrix *X,
       goto batch_cleanup;
     }
 
-    if (track_loss && acts[layers]->ndim == 2) {
-      FloatMatrix out_v = {bs, acts[layers]->shape[1],
-                           bs * acts[layers]->shape[1], acts[layers]->values};
-      FloatMatrix tgt_v = {bs, Y->cols, bs * Y->cols, target_t->values};
-      float batch_loss = (t->loss_type == NM_LOSS_CROSS_ENTROPY)
-                             ? nm_loss_cross_entropy(&out_v, &tgt_v)
-                             : nm_loss_mse(&out_v, &tgt_v);
-      total_loss += batch_loss * (float)bs;
-      total_samples += bs;
-    }
-
     t->training->optimizer_step += 1;
     FloatTensor *grad = tensor_pool_clone(&pool, acts[layers]);
     if (!grad) {
       status = NM_STATUS_ALLOC_FAILED;
       goto batch_cleanup;
     }
-    bool allow_nondet = t->training->batch_parallel.enabled &&
-                        !t->training->batch_parallel.deterministic;
-#pragma omp parallel for if (allow_nondet)
-    for (size_t j = 0; j < grad->numel; ++j)
-      grad->values[j] -= target_t->values[j];
+    {
+      const size_t out_cols = acts[layers]->numel / bs;
+      FloatMatrix out_v = {bs, out_cols, bs * out_cols, acts[layers]->values};
+      FloatMatrix tgt_v = {bs, Y->cols, bs * Y->cols, target_t->values};
+      FloatMatrix grad_v = {bs, out_cols, bs * out_cols, grad->values};
+      float batch_loss = 0.0f;
+      status = trainable_output_grad(t, &out_v, &tgt_v, &grad_v, shortcut,
+                                     track_loss ? &batch_loss : NULL);
+      if (status != NM_STATUS_OK)
+        goto batch_cleanup;
+      if (track_loss) {
+        total_loss += batch_loss * (float)bs;
+        total_samples += bs;
+      }
+    }
 
     for (ssize_t i = (ssize_t)layers - 1; i >= 0; --i) {
       bool skip = (i == (ssize_t)layers - 1) && shortcut;
@@ -251,6 +250,92 @@ NmStatus nm_train_fit(NmTrainable *t, const FloatMatrix *X, const FloatMatrix *Y
       log_info("Epoch %zu/%zu — loss: %.4f", e + 1, cfg->epochs, epoch_loss);
   }
   return NM_STATUS_OK;
+}
+
+NmStatus nm_train_input_gradient(const NmTrainable *t, const FloatMatrix *X,
+                                 const FloatMatrix *G, FloatMatrix *out) {
+  if (!t || !t->training || !t->backend || !X || !out || t->num_layers == 0)
+    return NM_STATUS_INVALID_ARGUMENT;
+  const size_t flat = shape_flat_size(t->input_shape);
+  if (X->cols != flat || out->rows != X->rows || out->cols != X->cols ||
+      (G && G->rows != X->rows))
+    return NM_STATUS_INVALID_ARGUMENT;
+
+  /* Learning rate 0 turns every optimizer call of the backward pass into a
+   * no-op (optimizer_apply_array), so the layers only pass gradients on. */
+  NmOptimizerConfig frozen = t->training->optimizer_config;
+  frozen.learning_rate = 0.0f;
+  const size_t layers = t->num_layers;
+  const size_t chunk = 256;
+
+  NmTensorPool pool;
+  if (!tensor_pool_init(&pool))
+    return NM_STATUS_ALLOC_FAILED;
+  FloatTensor **acts = calloc(layers + 1, sizeof(FloatTensor *));
+  FloatTensor **pidx = calloc(layers, sizeof(FloatTensor *));
+  NmStatus status = (acts && pidx) ? NM_STATUS_OK : NM_STATUS_ALLOC_FAILED;
+
+  for (size_t start = 0; status == NM_STATUS_OK && start < X->rows;
+       start += chunk) {
+    const size_t bs = X->rows - start < chunk ? X->rows - start : chunk;
+    FloatTensor input_view;
+    if (!init_batch_input_view(&input_view, X, t->input_shape, start, bs)) {
+      status = NM_STATUS_ALLOC_FAILED;
+      break;
+    }
+    tensor_pool_reset(&pool);
+    memset(acts, 0, (layers + 1) * sizeof(FloatTensor *));
+    memset(pidx, 0, layers * sizeof(FloatTensor *));
+    acts[0] = &input_view;
+    for (size_t i = 0; i < layers; ++i) {
+      acts[i + 1] = layer_forward(&t->layers[i], acts[i], &pidx[i], &pool,
+                                  t->backend);
+      if (!acts[i + 1]) {
+        status = NM_STATUS_INTERNAL_ERROR;
+        break;
+      }
+    }
+    if (status != NM_STATUS_OK)
+      break;
+
+    FloatTensor *grad = tensor_pool_clone(&pool, acts[layers]);
+    if (!grad) {
+      status = NM_STATUS_ALLOC_FAILED;
+      break;
+    }
+    const size_t out_cols = grad->numel / bs;
+    if (G && G->cols != out_cols) {
+      status = NM_STATUS_INVALID_ARGUMENT;
+      break;
+    }
+    for (size_t j = 0; j < grad->numel; ++j)
+      grad->values[j] = G ? G->values[start * out_cols + j] : 1.0f;
+    if (t->layers[layers - 1].activation == NM_ACT_SOFTMAX) {
+      FloatMatrix s = {bs, out_cols, bs * out_cols, acts[layers]->values};
+      FloatMatrix g = {bs, out_cols, bs * out_cols, grad->values};
+      softmax_backward_rows(&s, &g);
+    }
+    for (size_t i = layers; i-- > 0;) {
+      grad = layer_backward(&t->layers[i], acts[i], acts[i + 1], grad, pidx[i],
+                            0.0f, false, &frozen, 0, &pool, t->backend);
+      if (!grad) {
+        status = NM_STATUS_INTERNAL_ERROR;
+        break;
+      }
+    }
+    if (status != NM_STATUS_OK)
+      break;
+    if (grad->numel != bs * flat) {
+      status = NM_STATUS_INTERNAL_ERROR;
+      break;
+    }
+    memcpy(out->values + start * flat, grad->values, bs * flat * sizeof(float));
+  }
+
+  free(acts);
+  free(pidx);
+  tensor_pool_destroy(&pool);
+  return status;
 }
 
 NmStatus nm_seq_fit(NmSeq *m, const FloatMatrix *X, const FloatMatrix *Y,

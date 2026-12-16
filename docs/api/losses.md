@@ -14,8 +14,8 @@
 - Cross-entropy expects probabilities in `[0, 1]` and one-hot targets. On
   continuous targets it gives meaningless (even negative) values, so use MSE
   for regression.
-- Custom losses are not available through `nm_api.h`
-  ([Optimization](optimization.md)).
+- A loss of your own goes in `NmFitOptions.loss_fn`
+  ([Training](training.md#your-own-loss)).
 
 The scalar helpers `nm_loss_mse` and `nm_loss_cross_entropy` on `FloatMatrix`
 belong to the [legacy API](../legacy/losses.md).

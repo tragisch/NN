@@ -315,9 +315,59 @@ bool trainable_weights_are_f32(const NmTrainable *t) {
 }
 
 bool trainable_uses_softmax_ce_shortcut(const NmTrainable *t) {
-  if (!t || t->num_layers == 0 || t->loss_type != NM_LOSS_CROSS_ENTROPY)
+  if (!t || t->num_layers == 0 || t->loss_type != NM_LOSS_CROSS_ENTROPY ||
+      (t->training && t->training->output_grad))
     return false;
   return t->layers[t->num_layers - 1].activation == NM_ACT_SOFTMAX;
+}
+
+void softmax_backward_rows(const FloatMatrix *softmax, FloatMatrix *grad) {
+  for (size_t r = 0; r < grad->rows; ++r) {
+    const float *s = softmax->values + r * softmax->cols;
+    float *g = grad->values + r * grad->cols;
+    double dot = 0.0;
+    for (size_t c = 0; c < grad->cols; ++c)
+      dot += (double)g[c] * (double)s[c];
+    for (size_t c = 0; c < grad->cols; ++c)
+      g[c] = s[c] * (g[c] - (float)dot);
+  }
+}
+
+NmStatus trainable_output_grad(const NmTrainable *t, const FloatMatrix *pred,
+                               const FloatMatrix *target, FloatMatrix *grad,
+                               bool shortcut, float *loss) {
+  const size_t n = pred->rows * pred->cols;
+  if (t->training->output_grad) {
+    float value = 0.0f;
+    if (!t->training->output_grad(pred, target, grad, &value,
+                                  t->training->output_grad_user) ||
+        !isfinite(value))
+      return NM_STATUS_INVALID_ARGUMENT;
+    /* The caller differentiates the batch mean; the backward pass sums. */
+    const float rows = (float)pred->rows;
+    for (size_t i = 0; i < n; ++i)
+      grad->values[i] *= rows;
+    if (loss)
+      *loss = value;
+  } else {
+    if (target->rows != pred->rows || target->cols != pred->cols)
+      return NM_STATUS_INVALID_ARGUMENT;
+    if (shortcut) {
+      nm_softmax_ce_grad(pred, target, grad);
+    } else {
+#pragma omp parallel for simd if (n > 16384)
+      for (size_t j = 0; j < n; ++j)
+        grad->values[j] = pred->values[j] - target->values[j];
+    }
+    if (loss)
+      *loss = t->loss_type == NM_LOSS_CROSS_ENTROPY
+                  ? nm_loss_cross_entropy(pred, target)
+                  : nm_loss_mse(pred, target);
+  }
+  if (!shortcut && t->num_layers > 0 &&
+      t->layers[t->num_layers - 1].activation == NM_ACT_SOFTMAX)
+    softmax_backward_rows(pred, grad);
+  return NM_STATUS_OK;
 }
 
 NmStatus model_train_one_epoch_dense_fast(NmTrainable *t, const FloatMatrix *X,
@@ -436,27 +486,17 @@ NmStatus model_train_one_epoch_dense_fast(NmTrainable *t, const FloatMatrix *X,
       break;
     }
 
-    if (track_loss) {
-      float batch_loss =
-          (t->loss_type == NM_LOSS_CROSS_ENTROPY)
-              ? nm_loss_cross_entropy(acts[num_layers], &target_batch)
-              : nm_loss_mse(acts[num_layers], &target_batch);
-      total_loss += batch_loss * (float)current_batch;
-      total_samples += current_batch;
-    }
-
     t->training->optimizer_step += 1;
     grad_a->rows = current_batch;
     grad_a->cols = acts[num_layers]->cols;
-    memcpy(grad_a->values, acts[num_layers]->values,
-           current_batch * acts[num_layers]->cols * sizeof(float));
-
-    if (shortcut) {
-      nm_softmax_ce_grad(acts[num_layers], &target_batch, grad_a);
-    } else {
-#pragma omp parallel for simd if (current_batch * acts[num_layers]->cols > 16384)
-      for (size_t j = 0; j < current_batch * acts[num_layers]->cols; ++j)
-        grad_a->values[j] -= target_batch.values[j];
+    float batch_loss = 0.0f;
+    status = trainable_output_grad(t, acts[num_layers], &target_batch, grad_a,
+                                   shortcut, track_loss ? &batch_loss : NULL);
+    if (status != NM_STATUS_OK)
+      break;
+    if (track_loss) {
+      total_loss += batch_loss * (float)current_batch;
+      total_samples += current_batch;
     }
 
     FloatMatrix *grad = grad_a;
@@ -505,10 +545,11 @@ NmStatus model_train_one_epoch_dense_fast(NmTrainable *t, const FloatMatrix *X,
       if (!optimizer_apply_matrix(&t->training->optimizer_config,
                                   t->training->optimizer_step, &p->w_slot,
                                   p->weights, scratch_gw,
-                                  1.0f / (float)current_batch) ||
+                                  1.0f / (float)current_batch, false) ||
           !optimizer_apply_matrix(
               &t->training->optimizer_config, t->training->optimizer_step,
-              &p->b_slot, p->bias, scratch_gb, 1.0f / (float)current_batch)) {
+              &p->b_slot, p->bias, scratch_gb, 1.0f / (float)current_batch,
+              true)) {
         status = NM_STATUS_INTERNAL_ERROR;
         break;
       }
@@ -813,11 +854,11 @@ static FloatTensor *dense_bwd(NmDenseParams *p, NmActivation act,
 
   FloatMatrix grad_b_v = {1, units, units, grad_b_t->values};
   if (!optimizer_apply_matrix(opt_cfg, opt_step, &p->w_slot, p->weights,
-                              &grad_w_v, 1.0f / (float)n)) {
+                              &grad_w_v, 1.0f / (float)n, false)) {
     return NULL;
   }
   if (!optimizer_apply_matrix(opt_cfg, opt_step, &p->b_slot, p->bias, &grad_b_v,
-                              1.0f / (float)n)) {
+                              1.0f / (float)n, true)) {
     return NULL;
   }
 
@@ -858,11 +899,11 @@ static FloatTensor *conv2d_bwd(NmConv2dInternalParams *p, NmActivation act,
   backend->conv2d_bwd_bias(grad, gb);
 
   if (!optimizer_apply_tensor(opt_cfg, opt_step, &p->w_slot, p->weight, gw,
-                              1.0f / (float)n)) {
+                              1.0f / (float)n, false)) {
     return NULL;
   }
   if (!optimizer_apply_tensor(opt_cfg, opt_step, &p->b_slot, p->bias, gb,
-                              1.0f / (float)n)) {
+                              1.0f / (float)n, true)) {
     return NULL;
   }
 

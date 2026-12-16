@@ -53,6 +53,43 @@ NmTensor nm_tensor_2d(float *NM_NULLABLE data, size_t rows, size_t cols);
 size_t nm_tensor_numel(const NmTensor *NM_NONNULL tensor);
 void nm_tensor_free(NmTensor *NM_NONNULL tensor); /* only for nm_lib-owned data */
 
+/* ---- Preparing data ----------------------------------------------------- */
+
+/* Reads a CSV file of numbers into *out (free with nm_tensor_free), one row
+ * per line: shape {2, {rows, columns}}. `delimiter` 0 picks ',', ';' or tab
+ * from the first line. A first line that is not all numbers is taken as the
+ * header and skipped; blank lines and lines starting with '#' are skipped.
+ * Errors name the line and column. */
+NmStatus nm_data_load_csv(const char *NM_NONNULL path, char delimiter,
+                          NmTensor *NM_NONNULL out);
+
+/* Copies `count` columns starting at `first` of a table (rows x values) into
+ * *out (nm_lib-owned), e.g. the features and the label column of a CSV. */
+NmStatus nm_data_columns(const NmTensor *NM_NONNULL table, size_t first,
+                         size_t count, NmTensor *NM_NONNULL out);
+
+/* Class indices (one value per row: 0, 1, 2, ...) as one-hot rows in *out
+ * (nm_lib-owned), shape {2, {rows, classes}}. classes == 0: largest label
+ * + 1. */
+NmStatus nm_data_one_hot(const NmTensor *NM_NONNULL labels, size_t classes,
+                         NmTensor *NM_NONNULL out);
+
+/* Standardizes every column in place to mean 0 and standard deviation 1 and
+ * stores the column means and standard deviations (one float per column,
+ * either may be NULL) so that test data can get the same transform with
+ * nm_data_standardize_with. Constant columns keep std 1. */
+NmStatus nm_data_standardize(NmTensor *NM_NONNULL data, float *NM_NULLABLE mean,
+                             float *NM_NULLABLE std);
+NmStatus nm_data_standardize_with(NmTensor *NM_NONNULL data,
+                                  const float *NM_NONNULL mean,
+                                  const float *NM_NONNULL std);
+
+/* Shuffles the rows of x, and of y in the same order (y may be NULL); the
+ * same seed gives the same order. Do it before fit when the file is sorted,
+ * because validation_split takes the last rows. */
+NmStatus nm_data_shuffle(NmTensor *NM_NONNULL x, NmTensor *NM_NULLABLE y,
+                         uint64_t seed);
+
 /* ---- Describing a model ----------------------------------------------- */
 
 typedef struct NmSpec NmSpec;
@@ -91,6 +128,21 @@ void nm_network_free(NmNetwork *NM_NULLABLE model);
 
 /* ---- Training ---------------------------------------------------------- */
 
+/* A loss of your own (NmFitOptions.loss_fn). Called once per batch with the
+ * network's predictions and the targets you passed (the inputs when you
+ * passed none), one row per example; the targets may have any number of
+ * columns. It is also called to report losses: on the training and the
+ * validation rows after each epoch when fit has a progress callback, and
+ * once more in train_step when its `loss` is wanted. Return the loss of the
+ * batch as the MEAN over its rows and write its gradient with respect to the
+ * predictions into `grad` (same shape as the predictions, zeroed before the
+ * call). A non-finite loss or gradient stops training with
+ * NM_STATUS_INVALID_ARGUMENT. The call runs on the training thread while the
+ * network is locked: do not call nm_network_* on the same network from it. */
+typedef float (*NmLossFn)(const NmTensor *NM_NONNULL predictions,
+                          const NmTensor *NM_NONNULL targets,
+                          NmTensor *NM_NONNULL grad, void *NM_NULLABLE user);
+
 typedef struct {
   NmLoss loss;           /* NM_LOSS_NONE: cross-entropy if the network
                             ends in Softmax, else mean squared error (also
@@ -101,6 +153,11 @@ typedef struct {
   size_t epochs;
   bool shuffle;          /* reshuffle the training rows every epoch */
   float validation_split; /* fraction of the last rows held out, 0 .. <1 */
+  float weight_decay;    /* decoupled (AdamW style), weights only; 0: off */
+  float clip_norm;       /* scale each weight or bias gradient down to this
+                            L2 norm (per tensor, like Keras clipnorm); 0: off */
+  NmLossFn NM_NULLABLE loss_fn; /* your own loss; replaces `loss` */
+  void *NM_NULLABLE loss_user;  /* passed to loss_fn */
 } NmFitOptions;
 
 NmFitOptions nm_fit_options_default(void);
@@ -123,6 +180,46 @@ NmStatus nm_network_fit(NmNetwork *NM_NONNULL model, NmTensor inputs,
                       const NmFitOptions *NM_NULLABLE options,
                       NmProgressFn NM_NULLABLE progress,
                       void *NM_NULLABLE user);
+
+/* One optimizer update on `inputs` as a single batch, for training loops of
+ * your own (online learning, data from a simulation, schedules). Uses loss,
+ * optimizer, learning_rate, weight_decay, clip_norm and loss_fn of `options`
+ * (NULL: defaults) and ignores the rest. The optimizer state carries over
+ * between steps and fits as long as loss and optimizer stay the same.
+ * `loss` (optional) receives the batch loss before the update, which costs
+ * one extra forward pass. */
+NmStatus nm_network_train_step(NmNetwork *NM_NONNULL network, NmTensor inputs,
+                               const NmTensor *NM_NULLABLE targets,
+                               const NmFitOptions *NM_NULLABLE options,
+                               float *NM_NULLABLE loss);
+
+/* ---- Gradients and weights --------------------------------------------- */
+
+/* Gradient with respect to the inputs: for every example,
+ * out = (d output / d input)^T * output_grad, where output_grad has one row
+ * per example and one column per output (NULL: all ones, the gradient of the
+ * summed outputs). For one output that is simply d output / d input. Use it
+ * for sensitivity analysis or to optimize the input of a trained surrogate.
+ * Allocates *out (free with nm_tensor_free) with the shape of `inputs`.
+ * Changes nothing in the network. Layer chains only (Dense, Conv2D,
+ * MaxPool2D, Flatten), not imported graphs that run on the interpreter. */
+NmStatus nm_network_input_gradient(const NmNetwork *NM_NONNULL network,
+                                   NmTensor inputs,
+                                   const NmTensor *NM_NULLABLE output_grad,
+                                   NmTensor *NM_NONNULL out);
+
+/* All trainable values as one flat vector of nm_network_parameter_count()
+ * floats, in the order the network stores them: for networks built with
+ * nm_network_build layer by layer, each layer's weights (row-major) and then
+ * its biases; for imported ones the order of the document's constants.
+ * `count` must equal that number. Use them with optimizers of your own (CMA-ES, Nelder-Mead,
+ * evolution), for warm starts or to average networks. */
+NmStatus nm_network_get_weights(const NmNetwork *NM_NONNULL network,
+                                float *NM_NONNULL values, size_t count);
+/* Replaces all trainable values. The optimizer state (momentum, Adam
+ * moments) starts fresh. Rejected for weights bound read-only. */
+NmStatus nm_network_set_weights(NmNetwork *NM_NONNULL network,
+                                const float *NM_NONNULL values, size_t count);
 
 /* ---- Using ------------------------------------------------------------- */
 

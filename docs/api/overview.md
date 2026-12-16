@@ -10,9 +10,11 @@ programs never include them.
 | Group | Functions |
 | --- | --- |
 | Data | `NmTensor`, `nm_tensor_2d`, `nm_tensor_numel`, `nm_tensor_free` |
+| Prepare data | `nm_data_load_csv`, `nm_data_columns`, `nm_data_one_hot`, `nm_data_standardize`, `nm_data_standardize_with`, `nm_data_shuffle` ([Data](data.md)) |
 | Describe | `nm_spec_new`, `nm_spec_dense`, `nm_spec_conv2d`, `nm_spec_maxpool2d`, `nm_spec_flatten`, `nm_spec_free` |
 | Build | `nm_build_options_default`, `nm_network_build`, `nm_network_free` |
-| Train | `nm_fit_options_default`, `nm_network_fit`, `NmProgressFn` |
+| Train | `nm_fit_options_default`, `nm_network_fit`, `nm_network_train_step`, `NmProgressFn`, `NmLossFn` |
+| Gradients, weights | `nm_network_input_gradient`, `nm_network_get_weights`, `nm_network_set_weights` |
 | Use | `nm_network_predict`, `nm_network_predict_inputs`, `nm_network_predict_batches`, `nm_network_evaluate`, `nm_network_input_count`, `nm_network_input_info` |
 | Inspect | `nm_network_parameter_count`, `nm_network_summary` |
 | Persist | `nm_network_save`, `nm_network_load`, `nm_network_import_graphir`, `nm_network_export_graphir` |

@@ -78,6 +78,9 @@ nm_network_fit(net, inputs, &targets, &fit, progress_callback, user_data);
 | `epochs` | `10` | passes over the training rows |
 | `shuffle` | `true` | reshuffles every epoch; works on a copy, your data stays in order |
 | `validation_split` | `0` | fraction of the **last** rows held out; they are not shuffled in |
+| `weight_decay` | `0` | decoupled weight decay on weights (not biases) |
+| `clip_norm` | `0` | limit for the L2 norm of each weight or bias gradient |
+| `loss_fn`, `loss_user` | `NULL` | your own loss instead of `loss` ([Training](../api/training.md#your-own-loss)) |
 
 Things to know:
 
@@ -85,7 +88,8 @@ Things to know:
   cross-entropy after Softmax and mean squared error after any other output
   (also Sigmoid). Name the loss when you want something else.
 - **Order your data before `validation_split`.** The held-out rows are the
-  last ones. If your file is sorted by class or by time, shuffle it first.
+  last ones. If your file is sorted by class or by time, shuffle it first
+  (`nm_data_shuffle`, see [Data](../api/data.md)).
 - **The progress callback costs a forward pass.** It receives the loss on the
   training rows and, with `validation_split`, on the held-out rows
   (`NAN` without). Return non-zero to stop early; `fit` then returns

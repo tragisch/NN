@@ -113,9 +113,19 @@ typedef struct {
   bool dense_only;
 } NmExecPlan;
 
+/* A caller-defined loss for training: writes the loss of the batch (the mean
+ * over its rows) to *loss and its gradient with respect to `pred` to `grad`
+ * (same shape as `pred`). `target` is whatever the caller passed as targets,
+ * one row per example. Returns false to stop training with an error. */
+typedef bool (*NmOutputGradFn)(const FloatMatrix *pred,
+                               const FloatMatrix *target, FloatMatrix *grad,
+                               float *loss, void *user);
+
 typedef struct {
   NmOptimizerConfig optimizer_config;
   uint64_t optimizer_step;
+  NmOutputGradFn output_grad; /* NULL: the built-in loss (loss_type) */
+  void *output_grad_user;
   NmAutogradMode autograd_mode;
   NmBatchParallelConfig batch_parallel;
   NmExecTrace last_trace;

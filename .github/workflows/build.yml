@@ -28,7 +28,7 @@ jobs:
         run: bazel test //app/nm_lib/...
 
       - name: Run API tests with ASan/UBSan
-        run: bazel test --config=dev //app/nm_lib:test_nm_api //app/nm_lib:test_nm
+        run: bazel test --config=dev //app/nm_lib:test_nm_api //app/nm_lib:test_nm_api_optim //app/nm_lib:test_nm
 
       # What a user without Bazel does: nm_lib's include directory only (no
       # mMatrix headers) and the self-contained static archive.

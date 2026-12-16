@@ -125,6 +125,8 @@ typedef struct {
   float beta1;
   float beta2;
   float epsilon;
+  float weight_decay; /* keep in step with nm_types.h */
+  float clip_norm;
 } NmOptimizerConfig;
 
 typedef enum {
