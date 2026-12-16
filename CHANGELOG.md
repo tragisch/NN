@@ -4,6 +4,8 @@
 
 ### Added
 
+- `bench_nm_graph_interp` in `share/benchmark_google`: a transformer
+  feed-forward block through the GraphIR interpreter.
 - `nm_network_train_step`: one optimizer update on one batch, for training
   loops of your own.
 - `nm_network_input_gradient`: gradient of the output with respect to the
@@ -28,6 +30,16 @@
   (`NM_STATUS_UNSUPPORTED_TYPE`): its derivative was ignored there.
 - `nm_data_load_csv` reads numbers in the C locale and reports a first line
   that looks numeric but does not parse instead of skipping it as a header.
+- The GraphIR interpreter runs on mMatrix kernels (`st_interp`, `sm_apply_*`,
+  `st_conv2d_nchw`, `st_maxpool2d_nchw`) instead of its own copies; nm_lib
+  needs mMatrix 0.4.3. Activations use vForce on Apple. Visible effects:
+  ReLU and ReduceMax keep NaN (ReLU used to turn it into 0, ReduceMax used to
+  skip it), Conv2D/MaxPool2D shapes that mMatrix rejects fail with
+  `NM_STATUS_INTERNAL_ERROR` instead of falling back to a scalar loop, and a
+  MaxPool2D kernel of size 0 is rejected on import
+  (`NM_STATUS_UNSUPPORTED_TYPE`).
+- Softmax backward and bias gradients in training use mMatrix's
+  `sm_softmax_backward` and `sm_sum_rows_into`.
 
 ### Fixed
 

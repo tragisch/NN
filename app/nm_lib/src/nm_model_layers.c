@@ -321,18 +321,6 @@ bool trainable_uses_softmax_ce_shortcut(const NmTrainable *t) {
   return t->layers[t->num_layers - 1].activation == NM_ACT_SOFTMAX;
 }
 
-void softmax_backward_rows(const FloatMatrix *softmax, FloatMatrix *grad) {
-  for (size_t r = 0; r < grad->rows; ++r) {
-    const float *s = softmax->values + r * softmax->cols;
-    float *g = grad->values + r * grad->cols;
-    double dot = 0.0;
-    for (size_t c = 0; c < grad->cols; ++c)
-      dot += (double)g[c] * (double)s[c];
-    for (size_t c = 0; c < grad->cols; ++c)
-      g[c] = s[c] * (g[c] - (float)dot);
-  }
-}
-
 NmStatus trainable_output_grad(const NmTrainable *t, const FloatMatrix *pred,
                                const FloatMatrix *target, FloatMatrix *grad,
                                bool shortcut, float *loss) {
@@ -365,8 +353,9 @@ NmStatus trainable_output_grad(const NmTrainable *t, const FloatMatrix *pred,
                   : nm_loss_mse(pred, target);
   }
   if (!shortcut && t->num_layers > 0 &&
-      t->layers[t->num_layers - 1].activation == NM_ACT_SOFTMAX)
-    softmax_backward_rows(pred, grad);
+      t->layers[t->num_layers - 1].activation == NM_ACT_SOFTMAX &&
+      !sm_softmax_backward(pred, grad))
+    return NM_STATUS_INTERNAL_ERROR;
   return NM_STATUS_OK;
 }
 
@@ -533,16 +522,8 @@ NmStatus model_train_one_epoch_dense_fast(NmTrainable *t, const FloatMatrix *X,
         break;
       }
 
-      scratch_gb->rows = 1;
-      scratch_gb->cols = grad->cols;
-      for (size_t col = 0; col < grad->cols; ++col) {
-        float sum = 0.0f;
-        for (size_t row = 0; row < current_batch; ++row)
-          sum += grad->values[row * grad->cols + col];
-        scratch_gb->values[col] = sum;
-      }
-
-      if (!optimizer_apply_matrix(&t->training->optimizer_config,
+      if (!sm_sum_rows_into(grad, scratch_gb) ||
+          !optimizer_apply_matrix(&t->training->optimizer_config,
                                   t->training->optimizer_step, &p->w_slot,
                                   p->weights, scratch_gw,
                                   1.0f / (float)current_batch, false) ||
@@ -845,14 +826,9 @@ static FloatTensor *dense_bwd(NmDenseParams *p, NmActivation act,
   FloatTensor *grad_b_t = tensor_pool_acquire(pool, 1, (size_t[]){units});
   if (!grad_b_t)
     return NULL;
-  for (size_t j = 0; j < units; ++j) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < n; ++i)
-      sum += grad->values[i * units + j];
-    grad_b_t->values[j] = sum;
-  }
-
   FloatMatrix grad_b_v = {1, units, units, grad_b_t->values};
+  if (!sm_sum_rows_into(&grad_v, &grad_b_v))
+    return NULL;
   if (!optimizer_apply_matrix(opt_cfg, opt_step, &p->w_slot, p->weights,
                               &grad_w_v, 1.0f / (float)n, false)) {
     return NULL;

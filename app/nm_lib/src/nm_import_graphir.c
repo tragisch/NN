@@ -757,7 +757,7 @@ static NmStatus read_node_config(const NodeInfo *info, NmIrNode *node,
     if (!int_attr(info->attrs, "kernel", a, 2, &n) || n != 2 ||
         !int_attr(info->attrs, "strides", c, 2, &n) || n != 2 ||
         !int_attr(info->attrs, "pads", b, 4, &n) || n != 4 || b[0] != b[2] ||
-        b[1] != b[3])
+        b[1] != b[3] || a[0] < 1 || a[1] < 1)
       return NM_STATUS_UNSUPPORTED_TYPE;
     node->cfg.maxpool2d.kernel_h = a[0];
     node->cfg.maxpool2d.kernel_w = a[1];

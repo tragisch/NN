@@ -313,7 +313,10 @@ NmStatus nm_train_input_gradient(const NmTrainable *t, const FloatMatrix *X,
     if (t->layers[layers - 1].activation == NM_ACT_SOFTMAX) {
       FloatMatrix s = {bs, out_cols, bs * out_cols, acts[layers]->values};
       FloatMatrix g = {bs, out_cols, bs * out_cols, grad->values};
-      softmax_backward_rows(&s, &g);
+      if (!sm_softmax_backward(&s, &g)) {
+        status = NM_STATUS_INTERNAL_ERROR;
+        break;
+      }
     }
     for (size_t i = layers; i-- > 0;) {
       grad = layer_backward(&t->layers[i], acts[i], acts[i + 1], grad, pidx[i],

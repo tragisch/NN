@@ -7,6 +7,7 @@ Dieses Verzeichnis enthält reproduzierbare Performance-Benchmarks für `nm`.
 - `//share/benchmark_google:bench_nm_relu`
 - `//share/benchmark_google:bench_nm_mnist`
 - `//share/benchmark_google:bench_nm_seq_conv`
+- `//share/benchmark_google:bench_nm_graph_interp` (GraphIR-Interpreter: LayerNorm, MatMul, GELU, Add, Softmax)
 
 ## Runner-Skript
 

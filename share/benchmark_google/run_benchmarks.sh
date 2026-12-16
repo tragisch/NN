@@ -23,7 +23,8 @@ echo "[bench] Building benchmark binaries in opt mode..."
 bazel build -c opt \
   //share/benchmark_google:bench_nm_relu \
   //share/benchmark_google:bench_nm_mnist \
-  //share/benchmark_google:bench_nm_seq_conv
+  //share/benchmark_google:bench_nm_seq_conv \
+  //share/benchmark_google:bench_nm_graph_interp
 
 HOST_NAME="$(hostname)"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -58,6 +59,7 @@ if [[ "${MODE}" == "quick" ]]; then
   run_case "//share/benchmark_google:bench_nm_relu" "relu_256x256" "BM_nm_relu/256/256"
   run_case "//share/benchmark_google:bench_nm_mnist" "mnist_predict_256_128" "BM_nm_mnist_predict/256/128"
   run_case "//share/benchmark_google:bench_nm_seq_conv" "seq_conv_predict_auto_nchw" "BM_nm_seq_conv_predict/8/3/32/32/16/3/0/0"
+  run_case "//share/benchmark_google:bench_nm_graph_interp" "graph_interp_ffn_128_256_1024" "BM_nm_graph_interp_ffn/128/256/1024/1"
 elif [[ "${MODE}" == "full" ]]; then
   run_case "//share/benchmark_google:bench_nm_relu" "relu_256x256" "BM_nm_relu/256/256"
   run_case "//share/benchmark_google:bench_nm_relu" "relu_1024x1024" "BM_nm_relu/1024/1024"
@@ -69,6 +71,7 @@ elif [[ "${MODE}" == "full" ]]; then
 
   run_case "//share/benchmark_google:bench_nm_seq_conv" "seq_conv_predict_auto_nchw" "BM_nm_seq_conv_predict/8/3/32/32/16/3/0/0"
   run_case "//share/benchmark_google:bench_nm_seq_conv" "seq_conv_predict_gemm_nchw" "BM_nm_seq_conv_predict/8/3/32/32/16/3/2/0"
+  run_case "//share/benchmark_google:bench_nm_graph_interp" "graph_interp_ffn_all" "BM_nm_graph_interp_ffn"
 else
   echo "Unknown mode '${MODE}'. Use: quick | full"
   exit 2
