@@ -445,6 +445,15 @@ static bool tview(FloatTensor *t, const float *data, const NmIrShape *shape) {
                                    ST_LAYOUT_CONTIGUOUS);
 }
 
+/* Frees what an mMatrix kernel attached to a borrowed view (packed weights,
+ * pipeline caches); the data itself stays with the interpreter. */
+static void tview_release(FloatTensor *t) {
+  if (t->extra && t->extra_free)
+    t->extra_free(t->extra);
+  t->extra = NULL;
+  t->extra_free = NULL;
+}
+
 static bool run_binary(uint8_t op, const float *a, const NmIrShape *sa,
                        const float *b, const NmIrShape *sb, float *out,
                        const NmIrShape *so) {
@@ -512,28 +521,39 @@ static bool run_conv2d(const NmIrNode *node, const float *in,
                        const NmIrShape *sw, const float *bias, float *out,
                        const NmIrShape *so) {
   NmIrShape bias_shape = {.ndim = 1, .dims = {sw->dims[0]}};
-  FloatTensor x, w, y, b;
+  FloatTensor x = {0}, w = {0}, y = {0}, b = {0};
   StConv2dParams params = st_conv2d_default_params();
   params.stride_h = node->cfg.conv2d.stride_h;
   params.stride_w = node->cfg.conv2d.stride_w;
   params.pad_h = node->cfg.conv2d.pad_h;
   params.pad_w = node->cfg.conv2d.pad_w;
-  return tview(&x, in, si) && tview(&w, weight, sw) && tview(&y, out, so) &&
-         (!bias || tview(&b, bias, &bias_shape)) &&
-         st_conv2d_nchw(&x, &w, bias ? &b : NULL, &params, &y);
+  const bool ok = tview(&x, in, si) && tview(&w, weight, sw) &&
+                  tview(&y, out, so) &&
+                  (!bias || tview(&b, bias, &bias_shape)) &&
+                  st_conv2d_nchw(&x, &w, bias ? &b : NULL, &params, &y);
+  /* The GEMM path packs the weight into `w.extra`, which only st_destroy
+   * would free; these views live on the stack. */
+  tview_release(&x);
+  tview_release(&w);
+  tview_release(&y);
+  tview_release(&b);
+  return ok;
 }
 
 static bool run_maxpool2d(const NmIrNode *node, const float *in,
                           const NmIrShape *si, float *out,
                           const NmIrShape *so) {
-  FloatTensor x, y;
-  return tview(&x, in, si) && tview(&y, out, so) &&
-         st_maxpool2d_nchw(&x, node->cfg.maxpool2d.kernel_h,
-                           node->cfg.maxpool2d.kernel_w,
-                           node->cfg.maxpool2d.stride_h,
-                           node->cfg.maxpool2d.stride_w,
-                           node->cfg.maxpool2d.pad_h,
-                           node->cfg.maxpool2d.pad_w, &y, NULL);
+  FloatTensor x = {0}, y = {0};
+  const bool ok = tview(&x, in, si) && tview(&y, out, so) &&
+                  st_maxpool2d_nchw(&x, node->cfg.maxpool2d.kernel_h,
+                                    node->cfg.maxpool2d.kernel_w,
+                                    node->cfg.maxpool2d.stride_h,
+                                    node->cfg.maxpool2d.stride_w,
+                                    node->cfg.maxpool2d.pad_h,
+                                    node->cfg.maxpool2d.pad_w, &y, NULL);
+  tview_release(&x);
+  tview_release(&y);
+  return ok;
 }
 
 static bool run_transpose(const NmIrNode *node, const void *in,

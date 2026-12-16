@@ -353,8 +353,9 @@ NmStatus trainable_output_grad(const NmTrainable *t, const FloatMatrix *pred,
                   : nm_loss_mse(pred, target);
   }
   if (!shortcut && t->num_layers > 0 &&
-      t->layers[t->num_layers - 1].activation == NM_ACT_SOFTMAX)
-    sm_softmax_backward(pred, grad);
+      t->layers[t->num_layers - 1].activation == NM_ACT_SOFTMAX &&
+      !sm_softmax_backward(pred, grad))
+    return NM_STATUS_INTERNAL_ERROR;
   return NM_STATUS_OK;
 }
 

@@ -8,7 +8,7 @@ Shaders. There is no Linux build yet.
 
 - Bazel (through `bazelisk`), Bzlmod enabled
 - Xcode command line tools (clang, the Metal and Accelerate frameworks)
-- Network access on the first build: Bazel fetches mMatrix (release 0.4.2,
+- Network access on the first build: Bazel fetches mMatrix (release 0.4.3,
   pinned with a checksum in `MODULE.bazel`) and the other dependencies.
   A local mMatrix checkout is only needed to work on mMatrix itself; point the
   build at it with `--override_repository=mmatrix=/path/to/mMatrix` in an
